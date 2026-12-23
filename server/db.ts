@@ -493,6 +493,22 @@ for (const sql of SECTION_B_MIGRATIONS) {
   }
 }
 
+// Non-destructive additive migrations for Messaging & Inbox CRM safety
+const MESSAGING_CRM_MIGRATIONS = [
+  'ALTER TABLE threads ADD COLUMN followUpPaused INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE threads ADD COLUMN hasMedia INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE threads ADD COLUMN lastMediaType TEXT',
+  'ALTER TABLE threads ADD COLUMN autoReplyCount INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE threads ADD COLUMN lastAutoReplyAt TEXT',
+];
+for (const sql of MESSAGING_CRM_MIGRATIONS) {
+  try {
+    db.exec(sql);
+  } catch {
+    // Column already exists
+  }
+}
+
 // One-time idempotent sync of legacy suppression_entries into unified blacklist (Decision #2)
 try {
   const existingSupp = db
@@ -1794,6 +1810,11 @@ export function listThreads(): InboxThread[] {
       followUpSent: Boolean(r.followUpSent),
       followUpStep: r.followUpStep !== null && r.followUpStep !== undefined ? Number(r.followUpStep) : 0,
       notes: r.notes ? String(r.notes) : undefined,
+      followUpPaused: Boolean(r.followUpPaused),
+      hasMedia: Boolean(r.hasMedia),
+      lastMediaType: r.lastMediaType ? String(r.lastMediaType) : undefined,
+      autoReplyCount: Number(r.autoReplyCount ?? 0),
+      lastAutoReplyAt: r.lastAutoReplyAt ? String(r.lastAutoReplyAt) : undefined,
       messages: msgs.map((m) => ({
         id: String(m.id),
         sender: m.sender as 'lead' | 'account',
@@ -1804,6 +1825,27 @@ export function listThreads(): InboxThread[] {
   });
 }
 
+export function getThreadById(id: string): InboxThread | null {
+  return listThreads().find((t) => t.id === id) ?? null;
+}
+
+export function setThreadFollowUpPaused(id: string, paused: boolean): boolean {
+  const wsId = getCurrentWorkspaceId();
+  const r = db
+    .prepare('UPDATE threads SET followUpPaused = ? WHERE id = ? AND workspace_id = ?')
+    .run(paused ? 1 : 0, id, wsId);
+  notifyStateChanged();
+  return Number(r.changes ?? 0) > 0;
+}
+
+export function recordThreadAutoReply(id: string, isoTime = new Date().toISOString()): void {
+  const wsId = getCurrentWorkspaceId();
+  db.prepare(
+    'UPDATE threads SET autoReplyCount = COALESCE(autoReplyCount, 0) + 1, lastAutoReplyAt = ? WHERE id = ? AND workspace_id = ?'
+  ).run(isoTime, id, wsId);
+  notifyStateChanged();
+}
+
 export function upsertThread(
   t: Omit<InboxThread, 'messages'> & {
     peerId?: string;
@@ -1812,21 +1854,29 @@ export function upsertThread(
     followUpSent?: boolean;
     followUpStep?: number;
     notes?: string;
+    hasMedia?: boolean;
+    lastMediaType?: string;
   }
 ): void {
   const wsId = getCurrentWorkspaceId();
   db.prepare(
-    `INSERT INTO threads (id, peerId, leadName, leadUsername, accountId, accountPhone, accountName, unreadCount, status, lastOutboundAt, followUpSent, followUpStep, notes, workspace_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO threads (id, peerId, leadName, leadUsername, accountId, accountPhone, accountName, unreadCount, status, lastOutboundAt, followUpSent, followUpStep, notes, hasMedia, lastMediaType, workspace_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        leadName = excluded.leadName,
        leadUsername = excluded.leadUsername,
        unreadCount = excluded.unreadCount,
-       status = excluded.status,
+       status = CASE
+         WHEN threads.status = 'converted' THEN 'converted'
+         WHEN excluded.unreadCount = 0 AND threads.status = 'replied' THEN 'replied'
+         ELSE excluded.status
+       END,
        lastOutboundAt = COALESCE(excluded.lastOutboundAt, threads.lastOutboundAt),
        followUpSent = CASE WHEN excluded.followUpSent = 1 THEN 1 ELSE threads.followUpSent END,
        followUpStep = MAX(threads.followUpStep, excluded.followUpStep),
-       notes = COALESCE(excluded.notes, threads.notes)
+       notes = COALESCE(excluded.notes, threads.notes),
+       hasMedia = CASE WHEN excluded.hasMedia = 1 THEN 1 ELSE threads.hasMedia END,
+       lastMediaType = COALESCE(excluded.lastMediaType, threads.lastMediaType)
      WHERE threads.workspace_id = excluded.workspace_id`
   ).run(
     t.id,
@@ -1842,6 +1892,8 @@ export function upsertThread(
     t.followUpSent ? 1 : 0,
     t.followUpStep ?? 0,
     t.notes ?? null,
+    t.hasMedia ? 1 : 0,
+    t.lastMediaType ?? null,
     wsId
   );
   notifyStateChanged();

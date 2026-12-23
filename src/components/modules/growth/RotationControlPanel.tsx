@@ -161,6 +161,9 @@ export const RotationControlPanel: React.FC = () => {
   const [error, setError] = useState('');
   const [countdown, setCountdown] = useState(() => computeNextResetCountdown(new Date(), 'UTC'));
   const [pauseMinutesByAcc, setPauseMinutesByAcc] = useState<Record<string, number>>({});
+  const [confirmResetAll, setConfirmResetAll] = useState(false);
+  const [excludeTargetId, setExcludeTargetId] = useState<string | null>(null);
+  const [excludeReason, setExcludeReason] = useState('');
 
   const loadAll = useCallback(async () => {
     setBusy(true);
@@ -171,21 +174,29 @@ export const RotationControlPanel: React.FC = () => {
         apiFetch('/api/growth-hub/rotation/analytics'),
         apiFetch('/api/growth-hub/rotation/stall-check'),
       ]);
+      const errors: string[] = [];
       if (qRes.ok) {
         const qData = await qRes.json();
         setQueue(qData.queue ?? []);
         setExcluded(qData.excludedAccounts ?? []);
         setDutyCycle(qData.dutyCycle ?? null);
         if (qData.config) setConfig(qData.config);
+      } else {
+        errors.push(`طابور التدوير (${qRes.status})`);
       }
       if (aRes.ok) {
         const aData = await aRes.json();
         setAnalytics(aData.analytics ?? null);
+      } else {
+        errors.push(`تحليلات التدوير (${aRes.status})`);
       }
       if (sRes.ok) {
         const sData = await sRes.json();
         setStalled(sData.stalled ?? []);
+      } else {
+        errors.push(`فحص التوقف الصامت (${sRes.status})`);
       }
+      if (errors.length > 0) setError(`تعذر تحميل: ${errors.join(' · ')}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر تحميل بيانات التدوير.');
     } finally {
@@ -291,7 +302,8 @@ export const RotationControlPanel: React.FC = () => {
   const runQueueAction = async (
     accountId: string,
     action: 'promote' | 'skip' | 'pause' | 'resume' | 'exclude' | 'reintegrate',
-    pauseMinutes?: number
+    pauseMinutes?: number,
+    reason?: string
   ) => {
     setError('');
     setFeedback('');
@@ -299,11 +311,13 @@ export const RotationControlPanel: React.FC = () => {
       const res = await apiFetch(`/api/growth-hub/rotation/queue/${accountId}/action`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, pauseMinutes }),
+        body: JSON.stringify({ action, pauseMinutes, reason }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'تعذر تنفيذ الإجراء.');
       setFeedback(`تم تنفيذ إجراء (${action}) على الحساب${pauseMinutes ? ` لمدة ${pauseMinutes} دقيقة` : ''}.`);
+      setExcludeTargetId(null);
+      setExcludeReason('');
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'فشل الإجراء.');
@@ -400,6 +414,8 @@ export const RotationControlPanel: React.FC = () => {
               value={Math.round(config.dutyCycleRestRatio * 100)}
               onChange={(e) => setConfig((prev) => ({ ...prev, dutyCycleRestRatio: Number(e.target.value) / 100 }))}
               onMouseUp={() => void saveConfig({ dutyCycleRestRatio: config.dutyCycleRestRatio })}
+              onTouchEnd={() => void saveConfig({ dutyCycleRestRatio: config.dutyCycleRestRatio })}
+              onKeyUp={() => void saveConfig({ dutyCycleRestRatio: config.dutyCycleRestRatio })}
               className="flex-1 min-w-[90px] accent-sky-600"
             />
             <input
@@ -460,24 +476,52 @@ export const RotationControlPanel: React.FC = () => {
             >
               <option value="UTC">UTC</option>
               <option value="Asia/Riyadh">Asia/Riyadh (+3)</option>
+              <option value="Asia/Baghdad">Asia/Baghdad (+3)</option>
+              <option value="Asia/Kuwait">Asia/Kuwait (+3)</option>
+              <option value="Asia/Qatar">Asia/Qatar (+3)</option>
+              <option value="Asia/Amman">Asia/Amman (+3)</option>
               <option value="Africa/Cairo">Africa/Cairo (+2)</option>
               <option value="Asia/Dubai">Asia/Dubai (+4)</option>
               <option value="Europe/Istanbul">Europe/Istanbul (+3)</option>
+              <option value="Europe/London">Europe/London (+0/+1)</option>
+              <option value="America/New_York">America/New_York (-5/-4)</option>
             </select>
           </div>
-          <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-white border border-slate-200">
+          <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-white border border-slate-200">
             <div>
               <div className="text-[11px] text-slate-500">الوقت المتبقي حتى 00:00 ({countdown.timezone})</div>
               <div className="text-xl font-bold text-slate-900 font-mono-tabular tracking-wider">{countdown.label}</div>
             </div>
-            <button
-              type="button"
-              onClick={() => void resetCounters()}
-              className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>تصفير الكل</span>
-            </button>
+            {confirmResetAll ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmResetAll(false);
+                    void resetCounters();
+                  }}
+                  className="min-h-[36px] px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold"
+                >
+                  تأكيد التصفير
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetAll(false)}
+                  className="min-h-[36px] px-2.5 rounded-lg border border-slate-300 text-xs text-slate-700"
+                >
+                  إلغاء
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmResetAll(true)}
+                className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>تصفير الكل</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -654,24 +698,40 @@ export const RotationControlPanel: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {sortedQueue.map((acc, idx) => (
+                {sortedQueue.map((acc, idx) => {
+                  const canReorder = sortBy === 'order';
+                  const restMs = acc.dutyRestUntil ? new Date(acc.dutyRestUntil).getTime() - Date.now() : 0;
+                  const restMin = restMs > 0 ? Math.ceil(restMs / 60000) : 0;
+                  return (
                   <tr
                     key={acc.id}
-                    draggable
-                    onDragStart={() => setDragId(acc.id)}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={() => void handleDrop(acc.id)}
-                    className={`hover:bg-slate-50 cursor-move ${dragId === acc.id ? 'opacity-50 bg-sky-50' : ''}`}
+                    draggable={canReorder}
+                    onDragStart={() => { if (canReorder) setDragId(acc.id); }}
+                    onDragOver={(e) => { if (canReorder) e.preventDefault(); }}
+                    onDrop={() => { if (canReorder) void handleDrop(acc.id); }}
+                    className={`hover:bg-slate-50 ${canReorder ? 'cursor-move' : ''} ${dragId === acc.id ? 'opacity-50 bg-sky-50' : ''}`}
                   >
                     <td className="py-2 px-2 font-mono-tabular whitespace-nowrap">
                       <span className="inline-flex items-center gap-1">
-                        <GripVertical className="w-3.5 h-3.5 text-slate-400" />
+                        {canReorder && <GripVertical className="w-3.5 h-3.5 text-slate-400" />}
                         {idx + 1}
                       </span>
                     </td>
                     <td className="py-2 px-2">
                       <div className="font-semibold text-slate-900">{acc.displayName}</div>
                       <div className="text-[11px] text-slate-500 font-mono-tabular">{acc.phone}</div>
+                      {restMin > 0 && (
+                        <div className="text-[10px] text-amber-700 font-semibold mt-0.5 flex items-center gap-1">
+                          <span>استراحة متبقية: {restMin}د</span>
+                          <button
+                            type="button"
+                            onClick={() => void runQueueAction(acc.id, 'resume')}
+                            className="underline text-emerald-700"
+                          >
+                            استئناف الآن
+                          </button>
+                        </div>
+                      )}
                     </td>
                     <td className="py-2 px-2 font-mono-tabular">{acc.healthScore}%</td>
                     <td className="py-2 px-2">
@@ -685,17 +745,19 @@ export const RotationControlPanel: React.FC = () => {
                       <div className="flex flex-wrap items-center gap-1">
                         <button
                           type="button"
-                          title="تحريك لأعلى"
+                          disabled={!canReorder || idx === 0}
+                          title={canReorder ? 'تحريك لأعلى' : 'اختر «الترتيب اليدوي» للتحريك'}
                           onClick={() => void moveItem(acc.id, -1)}
-                          className="p-1 rounded border border-slate-200 hover:bg-slate-100"
+                          className="p-1 rounded border border-slate-200 hover:bg-slate-100 disabled:opacity-40"
                         >
                           <ArrowUp className="w-3 h-3" />
                         </button>
                         <button
                           type="button"
-                          title="تحريك لأسفل"
+                          disabled={!canReorder || idx === sortedQueue.length - 1}
+                          title={canReorder ? 'تحريك لأسفل' : 'اختر «الترتيب اليدوي» للتحريك'}
                           onClick={() => void moveItem(acc.id, 1)}
-                          className="p-1 rounded border border-slate-200 hover:bg-slate-100"
+                          className="p-1 rounded border border-slate-200 hover:bg-slate-100 disabled:opacity-40"
                         >
                           <ArrowDown className="w-3 h-3" />
                         </button>
@@ -745,14 +807,39 @@ export const RotationControlPanel: React.FC = () => {
                           {acc.pausedInGrowth ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
                           {acc.pausedInGrowth ? 'استئناف' : 'إيقاف (د)'}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => void runQueueAction(acc.id, 'exclude')}
-                          className="px-2 py-1 rounded bg-rose-50 text-rose-800 border border-rose-200 text-[10px] flex items-center gap-0.5"
-                        >
-                          <UserX className="w-3 h-3" />
-                          استبعاد
-                        </button>
+                        {excludeTargetId === acc.id ? (
+                          <div className="flex items-center gap-1">
+                            <input
+                              placeholder="سبب الاستبعاد"
+                              value={excludeReason}
+                              onChange={(e) => setExcludeReason(e.target.value)}
+                              className="w-28 h-6 px-1.5 rounded border border-rose-300 bg-white text-[10px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void runQueueAction(acc.id, 'exclude', undefined, excludeReason.trim() || 'استبعاد يدوي')}
+                              className="px-2 py-1 rounded bg-rose-600 text-white text-[10px] font-semibold"
+                            >
+                              تأكيد
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => { setExcludeTargetId(null); setExcludeReason(''); }}
+                              className="text-[10px] text-slate-500"
+                            >
+                              إلغاء
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => { setExcludeTargetId(acc.id); setExcludeReason(''); }}
+                            className="px-2 py-1 rounded bg-rose-50 text-rose-800 border border-rose-200 text-[10px] flex items-center gap-0.5"
+                          >
+                            <UserX className="w-3 h-3" />
+                            استبعاد
+                          </button>
+                        )}
                         <button
                           type="button"
                           title="تصفير عداد الحساب"
@@ -764,7 +851,8 @@ export const RotationControlPanel: React.FC = () => {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

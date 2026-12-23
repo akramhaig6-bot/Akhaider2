@@ -14,11 +14,14 @@ import {
   getExtendedSystemSettings,
   getFingerprintById,
   getProxyById,
+  getSchedule,
   getSetting,
+  getThreadById,
   getWarmingPlanByAccount,
   incrementAccountJoinCount,
   incrementDailyStat,
   listProxies,
+  recordThreadAutoReply,
   setSetting,
   upsertProxy,
   insertBlacklistRule,
@@ -44,15 +47,17 @@ import { emitOperationalEvent } from './automationEvents';
 import {
   applyForwarderTransform,
   computeHealthDeductions,
-  detectOptOutKeyword,
+  evaluateAutoReplyOrchestration,
   evaluateCircuitBreaker,
   extractInterceptorMatches,
-  matchAutoResponderRule,
+  isWithinDailyDmCap,
 } from '../src/engine/operationsLogic';
 import {
   calculateTrustScore,
   convertSessionInputToGramJs,
+  effectiveWindow,
   handleProxyDropException,
+  isLeadBlacklisted,
   parseSpamBotReply,
   parseTelegramInviteHash,
 } from '../src/engine/omniLogic';
@@ -1470,105 +1475,227 @@ export async function runRealPhoneCheck(accountId: string, phones: string[]) {
   }
 }
 
-export async function syncRealInboxFromAccount(accountId: string) {
-  return withAccountClient(accountId, async (client, account) => {
-    const dialogs = await client.getDialogs({ limit: 15 });
-    let syncedCount = 0;
-    for (const d of dialogs) {
-      if (!d.isUser || !d.entity || !(d.entity instanceof Api.User) || d.entity.bot) continue;
-      const peer = d.entity;
-      const threadId = `th-${account.id}-${peer.id.toString()}`;
-      upsertThread({
-        id: threadId,
-        peerId: peer.id.toString(),
-        leadName: [peer.firstName, peer.lastName].filter(Boolean).join(' ') || peer.username || peer.id.toString(),
-        leadUsername: peer.username ? `@${peer.username}` : '',
-        accountId: account.id,
-        accountPhone: account.phone,
-        accountName: account.displayName,
-        unreadCount: d.unreadCount || 0,
-        status: d.unreadCount > 0 ? 'new' : 'replied',
-      });
-      const msgs = await client.getMessages(peer, { limit: 10 });
-      let lastOutboundIso: string | undefined;
-      for (const m of msgs.reverse()) {
-        if (!m.message) continue;
-        if (m.out) {
-          lastOutboundIso = new Date(m.date * 1000).toISOString();
-        }
-        insertMessage(threadId, {
-          id: `msg-${threadId}-${m.id}`,
-          sender: m.out ? 'account' : 'lead',
-          text: m.message,
-          timestamp: new Date(m.date * 1000).toTimeString().slice(0, 5),
-        });
-      }
-      if (lastOutboundIso) {
-        markThreadOutbound(threadId, lastOutboundIso);
-      }
+async function runWithAccountLockOrThrow<T>(
+  accountId: string,
+  owner: string,
+  module: 'adder' | 'dm' | 'scraper' | 'janitor' | 'warming' | 'accounts' | 'checker' | 'other',
+  fn: () => Promise<T>
+): Promise<T> {
+  const locked = await withAccountBusyLock(accountId, { owner, module }, fn);
+  if (!locked.acquired) {
+    throw new Error(
+      `الحساب مشغول حالياً بعملية أخرى (${locked.lock?.owner || 'mtproto'}). يرجى المحاولة بعد قليل.`
+    );
+  }
+  return locked.result;
+}
 
-      // Live Auto-Responder & Opt-Out Guard on latest incoming message
-      const latestIncoming = [...msgs].reverse().find((m) => !m.out && m.message);
-      if (latestIncoming?.message) {
-        const text = latestIncoming.message;
-        const optOutHit = detectOptOutKeyword(text);
-        if (optOutHit) {
+export async function syncRealInboxFromAccount(accountId: string) {
+  return runWithAccountLockOrThrow(accountId, 'inbox_sync', 'other', () =>
+    withAccountClient(accountId, async (client, account) => {
+      const dialogs = await client.getDialogs({ limit: 30 });
+      const globalSchedule = getSchedule();
+      const inWorkHours = effectiveWindow(null, globalSchedule, new Date()).allowed;
+      const unifiedBlacklist = listBlacklist();
+      const rules = opsRepo.listAutoResponderRules() as Array<Record<string, unknown>>;
+      const mappedRules = rules.map((r) => ({
+        id: String(r.id),
+        name: String(r.name ?? ''),
+        matchMode: String(r.match_mode ?? 'contains') as 'contains' | 'exact' | 'regex' | 'any',
+        pattern: String(r.pattern ?? ''),
+        action: String(r.action ?? 'auto_reply') as 'auto_reply' | 'draft' | 'handoff_human' | 'opt_out',
+        responseText: String(r.response_text ?? ''),
+        businessHoursOnly: Boolean(r.business_hours_only),
+        enabled: Boolean(r.enabled),
+        priority: Number(r.priority ?? 10),
+      }));
+
+      let syncedCount = 0;
+      let autoRepliedByRuleCount = 0;
+      let optOutCount = 0;
+      const geminiEligibleThreadIds: string[] = [];
+
+      for (const d of dialogs) {
+        if (!d.isUser || !d.entity || !(d.entity instanceof Api.User) || d.entity.bot) continue;
+        const peer = d.entity;
+        const threadId = `th-${account.id}-${peer.id.toString()}`;
+        const msgs = await client.getMessages(peer, { limit: 20 });
+        let lastOutboundIso: string | undefined;
+        let threadHasMedia = false;
+        let lastMediaType: string | undefined;
+
+        for (const m of msgs.reverse()) {
+          let displayText = m.message || '';
+          if (!displayText && m.media) {
+            threadHasMedia = true;
+            const mediaName = m.media.className || 'Media';
+            if (mediaName.includes('Photo')) lastMediaType = 'صورة';
+            else if (mediaName.includes('Document')) lastMediaType = 'ملف/وسائط';
+            else if (mediaName.includes('Geo')) lastMediaType = 'موقع';
+            else lastMediaType = 'وسائط';
+            displayText = `[${lastMediaType} مرفق]`;
+          } else if (m.media) {
+            threadHasMedia = true;
+            lastMediaType = m.media.className?.includes('Photo') ? 'صورة' : 'وسائط';
+          }
+          if (!displayText) continue;
+          if (m.out) {
+            lastOutboundIso = new Date(m.date * 1000).toISOString();
+          }
+          insertMessage(threadId, {
+            id: `msg-${threadId}-${m.id}`,
+            sender: m.out ? 'account' : 'lead',
+            text: displayText,
+            timestamp: new Date(m.date * 1000).toTimeString().slice(0, 5),
+          });
+        }
+
+        upsertThread({
+          id: threadId,
+          peerId: peer.id.toString(),
+          leadName: [peer.firstName, peer.lastName].filter(Boolean).join(' ') || peer.username || peer.id.toString(),
+          leadUsername: peer.username ? `@${peer.username}` : '',
+          accountId: account.id,
+          accountPhone: account.phone,
+          accountName: account.displayName,
+          unreadCount: d.unreadCount || 0,
+          status: d.unreadCount > 0 ? 'new' : 'replied',
+          hasMedia: threadHasMedia,
+          lastMediaType,
+        });
+        if (lastOutboundIso) {
+          markThreadOutbound(threadId, lastOutboundIso);
+        }
+
+        // Unified Auto-Responder Orchestrator (Opt-Out -> Blacklist -> CRM -> Loop Guard -> Rules -> Gemini Eligible)
+        const latestIncoming = [...msgs].find((m) => !m.out && m.message);
+        if (latestIncoming?.message && d.unreadCount > 0) {
+          const text = latestIncoming.message;
           const val = peer.username ? `@${peer.username}` : peer.id.toString();
-          opsRepo.addSuppressionEntry({
-            matchType: peer.username ? 'username' : 'userId',
-            matchValue: val,
-            reason: 'opt_out_keyword',
-            notes: `تم التقاط عبارة إلغاء اشتراك («${optOutHit}») من وارد MTProto`,
-          });
-          insertBlacklistRule({
-            id: `bl-opt-${Date.now()}-${peer.id.toString().slice(-4)}`,
-            type: peer.username ? 'username' : 'userId',
-            value: val.replace(/^@+/, ''),
-            reason: `إلغاء اشتراك تلقائي (${optOutHit})`,
-          });
-          opsRepo.upsertCrmThreadMeta(threadId, { dealStage: 'unsubscribed', inboxState: 'done' });
-          void emitOperationalEvent({
-            eventType: 'inbox.opt_out',
-            severity: 'info',
-            category: 'compliance',
-            title: `إلغاء اشتراك تلقائي: ${val}`,
-            message: `التُقطت كلمة «${optOutHit}» وأُضيف المستلم لقائمة الاستبعاد وتوقف الإرسال.`,
-            entityType: 'thread',
-            entityId: threadId,
-          });
-        } else {
-          const rules = opsRepo.listAutoResponderRules() as Array<Record<string, unknown>>;
-          const matchedIdx = matchAutoResponderRule(
-            text,
-            rules.map((r) => ({
-              matchMode: String(r.match_mode ?? 'contains') as 'contains' | 'exact' | 'regex' | 'any',
-              pattern: String(r.pattern ?? ''),
-              enabled: Boolean(r.enabled),
-              priority: Number(r.priority ?? 10),
-            }))
+          const existingThread = getThreadById(threadId);
+          const crmMetaRow = opsRepo.getCrmThreadMetaById(threadId) as {
+            deal_stage?: string;
+            inbox_state?: string;
+            snooze_until?: string | null;
+          } | undefined;
+          const blacklisted = isLeadBlacklisted(
+            { userId: peer.id.toString(), username: peer.username || '', displayName: '', bio: '' },
+            unifiedBlacklist,
+            'dm'
           );
-          if (matchedIdx >= 0) {
-            const matchedRule = rules[matchedIdx];
-            opsRepo.incrementAutoResponderRuleHit(String(matchedRule.id));
-            if (matchedRule.action === 'handoff_human') {
+
+          const decision = evaluateAutoReplyOrchestration({
+            incomingText: text,
+            isBlacklisted: blacklisted,
+            crmMeta: crmMetaRow
+              ? {
+                  dealStage: crmMetaRow.deal_stage,
+                  inboxState: crmMetaRow.inbox_state,
+                  snoozeUntil: crmMetaRow.snooze_until,
+                }
+              : undefined,
+            inWorkHours,
+            autoReplyCount: existingThread?.autoReplyCount ?? 0,
+            lastAutoReplyAt: existingThread?.lastAutoReplyAt ?? null,
+            rules: mappedRules,
+            geminiEnabled: true,
+          });
+
+          if (decision.action === 'opt_out') {
+            optOutCount += 1;
+            opsRepo.addSuppressionEntry({
+              matchType: peer.username ? 'username' : 'userId',
+              matchValue: val,
+              reason: 'opt_out_keyword',
+              scope: 'dm',
+              addedBy: 'auto',
+              notes: `تم التقاط عبارة إلغاء اشتراك («${decision.optOutKeyword || 'قاعدة'}») من وارد MTProto`,
+            });
+            insertBlacklistRule({
+              id: `bl-opt-${peer.id.toString()}`,
+              type: peer.username ? 'username' : 'userId',
+              value: val.replace(/^@+/, ''),
+              reason: `إلغاء اشتراك تلقائي (${decision.optOutKeyword || 'قاعدة'})`,
+              scope: 'dm',
+              addedBy: 'auto',
+            });
+            opsRepo.upsertCrmThreadMeta(threadId, { dealStage: 'unsubscribed', inboxState: 'done' });
+            if (decision.matchedRuleIndex >= 0 && mappedRules[decision.matchedRuleIndex]?.id) {
+              opsRepo.incrementAutoResponderRuleHit(mappedRules[decision.matchedRuleIndex].id);
+            }
+            void emitOperationalEvent({
+              eventType: 'inbox.opt_out',
+              severity: 'info',
+              category: 'compliance',
+              title: `إلغاء اشتراك تلقائي: ${val}`,
+              message: `التُقط طلب إيقاف وأُضيف المستلم لقائمة الاستبعاد وتوقفت كل الردود التلقائية.`,
+              entityType: 'thread',
+              entityId: threadId,
+            });
+          } else if (decision.matchedRuleIndex >= 0) {
+            const matchedRule = mappedRules[decision.matchedRuleIndex];
+            opsRepo.incrementAutoResponderRuleHit(matchedRule.id);
+            if (decision.action === 'handoff_human') {
               void emitOperationalEvent({
                 eventType: 'inbox.handoff_human',
                 severity: 'warning',
                 category: 'inbox',
                 title: `تسليم محادثة لمشغل بشري`,
-                message: `طابقت رسالة ${peer.username ? '@' + peer.username : peer.id.toString()} قاعدة «${matchedRule.name}».`,
+                message: `طابقت رسالة ${val} قاعدة «${matchedRule.name}».`,
                 entityType: 'thread',
                 entityId: threadId,
               });
+            } else if (decision.action === 'draft' && decision.responseText) {
+              opsRepo.upsertCrmThreadMeta(threadId, {
+                customFields: {
+                  ...((crmMetaRow as { customFields?: Record<string, string> } | undefined)?.customFields ?? {}),
+                  autoDraft: decision.responseText,
+                },
+              });
+              void emitOperationalEvent({
+                eventType: 'inbox.auto_draft',
+                severity: 'info',
+                category: 'inbox',
+                title: `مسودة رد آلي جاهزة`,
+                message: `تم حفظ مسودة رد من قاعدة «${matchedRule.name}» للمحادثة مع ${val}.`,
+                entityType: 'thread',
+                entityId: threadId,
+              });
+            } else if (decision.action === 'auto_reply' && decision.responseText && isWithinDailyDmCap(account).allowed) {
+              try {
+                await client.sendMessage(peer, { message: decision.responseText });
+                const nowIso = new Date().toISOString();
+                const nowTime = new Date().toTimeString().slice(0, 5);
+                insertMessage(threadId, {
+                  id: `msg-rule-${threadId}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+                  sender: 'account',
+                  text: decision.responseText,
+                  timestamp: nowTime,
+                });
+                markThreadOutbound(threadId, nowIso);
+                recordThreadAutoReply(threadId, nowIso);
+                upsertAccount({ ...account, dailyDmsUsed: account.dailyDmsUsed + 1 });
+                incrementDailyStat('dms', 1);
+                autoRepliedByRuleCount += 1;
+              } catch {
+                // avoid aborting full sync if one rule auto-reply fails
+              }
             }
+          } else if (decision.allowGemini) {
+            geminiEligibleThreadIds.push(threadId);
           }
         }
+        syncedCount += 1;
       }
-      syncedCount += 1;
-    }
-    appendLogEntry('System', account.phone, `تمت مزامنة ${syncedCount} محادثة فعلية في صندوق الوارد الموحد`, 'success');
-    return { syncedCount };
-  });
+      appendLogEntry(
+        'System',
+        account.phone,
+        `تمت مزامنة ${syncedCount} محادثة فعلية (${autoRepliedByRuleCount} رد بقواعد · ${optOutCount} إلغاء اشتراك)`,
+        'success'
+      );
+      return { syncedCount, autoRepliedByRuleCount, optOutCount, geminiEligibleThreadIds };
+    })
+  );
 }
 
 export async function markThreadReadOnTelegram(threadId: string, accountId?: string, peerId?: string) {
@@ -1594,57 +1721,95 @@ export async function sendRealDirectMessage(params: {
   followUpStep?: number;
   forwardFromChannel?: string;
   forwardMsgId?: number;
+  forwardWithText?: boolean;
+  skipBlacklistCheck?: boolean;
+  skipLock?: boolean;
+  enforceDailyCap?: boolean;
 }) {
-  return withAccountClient(params.accountId, async (client, account) => {
-    let sentSummary = params.text;
-    if (params.forwardFromChannel && params.forwardMsgId) {
-      const fromEntity = await client.getEntity(params.forwardFromChannel.trim());
-      await client.forwardMessages(params.peer, {
-        messages: [params.forwardMsgId],
-        fromPeer: fromEntity,
-      });
-      sentSummary = `[إعادة توجيه من ${params.forwardFromChannel} #${params.forwardMsgId}] ${params.text || ''}`.trim();
-    } else {
-      await client.sendMessage(params.peer, { message: params.text });
+  // Unified DM Blacklist / Opt-Out Guard (applies to manual DM, Inbox reply, Auto-Reply, and Follow-Up)
+  if (!params.skipBlacklistCheck) {
+    const cleanPeer = params.peer.trim().replace(/^@+/, '');
+    const unifiedBl = listBlacklist();
+    const hit = isLeadBlacklisted(
+      {
+        userId: cleanPeer,
+        username: params.peer.startsWith('@') ? params.peer : cleanPeer,
+        displayName: params.leadDisplayName || cleanPeer,
+        bio: '',
+      },
+      unifiedBl,
+      'dm'
+    );
+    if (hit) {
+      throw new Error(`المستلم (${params.peer}) مدرج في القائمة السوداء أو طلب إلغاء الاشتراك — تم منع الإرسال حمايةً للحساب.`);
     }
+  }
 
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const nowTime = now.toTimeString().slice(0, 5);
-    let targetThreadId = params.threadId;
-    if (!targetThreadId) {
-      const cleanPeer = params.peer.replace(/^@/, '');
-      targetThreadId = `th-${account.id}-${cleanPeer}`;
-      upsertThread({
-        id: targetThreadId,
-        peerId: params.peer,
-        leadName: params.leadDisplayName || params.peer,
-        leadUsername: params.peer.startsWith('@') ? params.peer : '',
-        accountId: account.id,
-        accountPhone: account.phone,
-        accountName: account.displayName,
-        unreadCount: 0,
-        status: 'replied',
-        lastOutboundAt: nowIso,
-        followUpSent: Boolean(params.markFollowUpSent),
-        followUpStep: params.followUpStep ?? 0,
+  const runSend = async () =>
+    withAccountClient(params.accountId, async (client, account) => {
+      if (params.enforceDailyCap !== false && !isWithinDailyDmCap(account).allowed) {
+        throw new Error(
+          `بلغ الحساب (${account.phone}) السقف اليومي للرسائل المباشرة (${account.dailyDmsUsed}/${account.dailyDmsCap}).`
+        );
+      }
+
+      let sentSummary = params.text;
+      if (params.forwardFromChannel && params.forwardMsgId) {
+        const fromEntity = await client.getEntity(params.forwardFromChannel.trim());
+        await client.forwardMessages(params.peer, {
+          messages: [params.forwardMsgId],
+          fromPeer: fromEntity,
+        });
+        if (params.forwardWithText && params.text.trim()) {
+          await client.sendMessage(params.peer, { message: params.text.trim() });
+          sentSummary = `[إعادة توجيه من ${params.forwardFromChannel} #${params.forwardMsgId}] + ${params.text.trim()}`;
+        } else {
+          sentSummary = `[إعادة توجيه من ${params.forwardFromChannel} #${params.forwardMsgId}]`;
+        }
+      } else {
+        await client.sendMessage(params.peer, { message: params.text });
+      }
+
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const nowTime = now.toTimeString().slice(0, 5);
+      let targetThreadId = params.threadId;
+      if (!targetThreadId) {
+        const cleanPeer = params.peer.replace(/^@/, '');
+        targetThreadId = `th-${account.id}-${cleanPeer}`;
+        upsertThread({
+          id: targetThreadId,
+          peerId: params.peer,
+          leadName: params.leadDisplayName || params.peer,
+          leadUsername: params.peer.startsWith('@') ? params.peer : '',
+          accountId: account.id,
+          accountPhone: account.phone,
+          accountName: account.displayName,
+          unreadCount: 0,
+          status: 'replied',
+          lastOutboundAt: nowIso,
+          followUpSent: Boolean(params.markFollowUpSent),
+          followUpStep: params.followUpStep ?? 0,
+        });
+      } else {
+        markThreadOutbound(targetThreadId, nowIso, params.markFollowUpSent, params.followUpStep);
+      }
+      insertMessage(targetThreadId, {
+        id: `msg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        sender: 'account',
+        text: sentSummary,
+        timestamp: nowTime,
       });
-    } else {
-      markThreadOutbound(targetThreadId, nowIso, params.markFollowUpSent, params.followUpStep);
-    }
-    insertMessage(targetThreadId, {
-      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      sender: 'account',
-      text: sentSummary,
-      timestamp: nowTime,
+      upsertAccount({
+        ...account,
+        dailyDmsUsed: account.dailyDmsUsed + 1,
+      });
+      incrementDailyStat('dms', 1);
+      return { ok: true, timestamp: nowTime, threadId: targetThreadId };
     });
-    upsertAccount({
-      ...account,
-      dailyDmsUsed: account.dailyDmsUsed + 1,
-    });
-    incrementDailyStat('dms', 1);
-    return { ok: true, timestamp: nowTime, threadId: targetThreadId };
-  });
+
+  if (params.skipLock) return runSend();
+  return runWithAccountLockOrThrow(params.accountId, 'send_dm', 'dm', runSend);
 }
 
 // ==========================================
@@ -1686,6 +1851,8 @@ export async function registerRealBotToken(token: string) {
 export async function syncBotUpdatesToInbox(botId: string) {
   const bot = getBotTokenById(botId);
   if (!bot) throw new Error('البوت المحدد غير موجود.');
+  const offsetKey = `bot_updates_offset_${bot.id}`;
+  const lastOffset = Number(getSetting<number>(offsetKey, 0) || 0);
   const updates = await callBotApi<
     Array<{
       update_id: number;
@@ -1693,17 +1860,54 @@ export async function syncBotUpdatesToInbox(botId: string) {
         message_id: number;
         date: number;
         text?: string;
+        caption?: string;
+        photo?: unknown[];
+        document?: unknown;
+        voice?: unknown;
+        video?: unknown;
+        sticker?: unknown;
         chat: { id: number; type: string; first_name?: string; username?: string; title?: string };
       };
     }>
-  >(bot.token, 'getUpdates');
+  >(bot.token, 'getUpdates', lastOffset > 0 ? { offset: lastOffset + 1, limit: 50 } : { limit: 50 });
+
+  const rules = opsRepo.listAutoResponderRules() as Array<Record<string, unknown>>;
+  const mappedRules = rules.map((r) => ({
+    id: String(r.id),
+    name: String(r.name ?? ''),
+    matchMode: String(r.match_mode ?? 'contains') as 'contains' | 'exact' | 'regex' | 'any',
+    pattern: String(r.pattern ?? ''),
+    action: String(r.action ?? 'auto_reply') as 'auto_reply' | 'draft' | 'handoff_human' | 'opt_out',
+    responseText: String(r.response_text ?? ''),
+    businessHoursOnly: Boolean(r.business_hours_only),
+    enabled: Boolean(r.enabled),
+    priority: Number(r.priority ?? 10),
+  }));
+  const inWorkHours = effectiveWindow(null, getSchedule(), new Date()).allowed;
+  const unifiedBlacklist = listBlacklist();
 
   let count = 0;
+  let maxUpdateId = lastOffset;
+  let optOutCount = 0;
+
   for (const u of updates) {
+    if (u.update_id > maxUpdateId) maxUpdateId = u.update_id;
     const m = u.message;
-    if (!m || !m.text) continue;
+    if (!m) continue;
+    let displayText = m.text || m.caption || '';
+    let hasMedia = false;
+    let lastMediaType: string | undefined;
+    if (m.photo) { hasMedia = true; lastMediaType = 'صورة'; }
+    else if (m.video) { hasMedia = true; lastMediaType = 'فيديو'; }
+    else if (m.voice) { hasMedia = true; lastMediaType = 'رسالة صوتية'; }
+    else if (m.document) { hasMedia = true; lastMediaType = 'ملف'; }
+    else if (m.sticker) { hasMedia = true; lastMediaType = 'ملصق'; }
+    if (!displayText && hasMedia) displayText = `[${lastMediaType} مرفق]`;
+    if (!displayText) continue;
+
     const chatId = String(m.chat.id);
     const threadId = `th-bot-${bot.id}-${chatId}`;
+    const existing = getThreadById(threadId);
     upsertThread({
       id: threadId,
       peerId: chatId,
@@ -1712,18 +1916,67 @@ export async function syncBotUpdatesToInbox(botId: string) {
       accountId: bot.id,
       accountPhone: bot.botUsername,
       accountName: bot.botName,
-      unreadCount: 1,
+      unreadCount: (existing?.unreadCount ?? 0) + 1,
       status: 'new',
+      hasMedia,
+      lastMediaType,
     });
     insertMessage(threadId, {
-      id: `msg-bot-${m.message_id}`,
+      id: `msg-bot-${bot.id}-${chatId}-${m.message_id}`,
       sender: 'lead',
-      text: m.text,
+      text: displayText,
       timestamp: new Date(m.date * 1000).toTimeString().slice(0, 5),
     });
+
+    const val = m.chat.username ? `@${m.chat.username}` : chatId;
+    const decision = evaluateAutoReplyOrchestration({
+      incomingText: displayText,
+      isBlacklisted: isLeadBlacklisted(
+        { userId: chatId, username: m.chat.username || '', displayName: '', bio: '' },
+        unifiedBlacklist,
+        'dm'
+      ),
+      inWorkHours,
+      autoReplyCount: existing?.autoReplyCount ?? 0,
+      lastAutoReplyAt: existing?.lastAutoReplyAt ?? null,
+      rules: mappedRules,
+      geminiEnabled: false,
+    });
+    if (decision.action === 'opt_out') {
+      optOutCount += 1;
+      opsRepo.addSuppressionEntry({
+        matchType: m.chat.username ? 'username' : 'userId',
+        matchValue: val,
+        reason: 'opt_out_keyword',
+        scope: 'dm',
+        addedBy: 'auto',
+        notes: `تم التقاط طلب إلغاء اشتراك عبر البوت ${bot.botUsername}`,
+      });
+      insertBlacklistRule({
+        id: `bl-opt-bot-${chatId}`,
+        type: m.chat.username ? 'username' : 'userId',
+        value: val.replace(/^@+/, ''),
+        reason: `إلغاء اشتراك تلقائي (${decision.optOutKeyword || 'قاعدة'})`,
+        scope: 'dm',
+        addedBy: 'auto',
+      });
+      opsRepo.upsertCrmThreadMeta(threadId, { dealStage: 'unsubscribed', inboxState: 'done' });
+    } else if (decision.matchedRuleIndex >= 0 && decision.action === 'auto_reply' && decision.responseText) {
+      try {
+        await sendBotReplyMessage(bot.id, chatId, decision.responseText, threadId);
+        recordThreadAutoReply(threadId);
+        opsRepo.incrementAutoResponderRuleHit(mappedRules[decision.matchedRuleIndex].id);
+      } catch {
+        // continue gracefully
+      }
+    }
     count += 1;
   }
-  return { syncedMessages: count };
+
+  if (maxUpdateId > lastOffset) {
+    setSetting(offsetKey, maxUpdateId);
+  }
+  return { syncedMessages: count, optOutCount };
 }
 
 export async function sendBotReplyMessage(
@@ -1736,12 +1989,23 @@ export async function sendBotReplyMessage(
 ) {
   const bot = getBotTokenById(botId);
   if (!bot) throw new Error('البوت المحدد غير موجود.');
+  const unifiedBl = listBlacklist();
+  const thread = threadId ? getThreadById(threadId) : null;
+  if (
+    isLeadBlacklisted(
+      { userId: chatId, username: thread?.leadUsername || '', displayName: thread?.leadName || '', bio: '' },
+      unifiedBl,
+      'dm'
+    )
+  ) {
+    throw new Error('المستلم مدرج في القائمة السوداء أو طلب إلغاء الاشتراك — تم منع إرسال رسالة البوت.');
+  }
   await callBotApi(bot.token, 'sendMessage', { chat_id: chatId, text });
   const now = new Date();
   const ts = now.toTimeString().slice(0, 5);
   if (threadId) {
     insertMessage(threadId, {
-      id: `msg-bot-out-${Date.now()}`,
+      id: `msg-bot-out-${bot.id}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
       sender: 'account',
       text,
       timestamp: ts,
@@ -2128,13 +2392,14 @@ export async function inviteSingleLeadToGroup(params: {
   dmFallbackOnPrivacy?: boolean;
   isBasicGroup?: boolean;
   phoneMode?: boolean;
+  checkMemberCountAfter?: boolean;
 }): Promise<{
   status: 'added' | 'privacy_restricted' | 'skipped' | 'soft_fail';
   errorCode?: string;
   message: string;
   memberCountAfter?: number;
 }> {
-  const peerTarget = params.lead.username || params.lead.userId || params.lead.phone;
+  const peerTarget = params.phoneMode && params.lead.phone ? params.lead.phone : params.lead.username || params.lead.userId || params.lead.phone;
   if (!peerTarget) {
     throw new Error('USERNAME_INVALID: العضو لا يمتلك معرفاً قابلاً للإضافة.');
   }
@@ -2142,8 +2407,9 @@ export async function inviteSingleLeadToGroup(params: {
   return withAccountClient(params.accountId, async (client, account) => {
     const channel = await client.getEntity(params.targetGroup.trim());
     let userEntity: Api.TypeInputPeer;
+    let importedUsersToCleanup: Api.TypeInputUser[] = [];
 
-    if (params.phoneMode && params.lead.phone && !params.lead.username && !params.lead.userId) {
+    if (params.phoneMode && params.lead.phone) {
       const imported = await client.invoke(
         new Api.contacts.ImportContacts({
           contacts: [
@@ -2165,6 +2431,7 @@ export async function inviteSingleLeadToGroup(params: {
         };
       }
       userEntity = await client.getInputEntity(users[0]);
+      importedUsersToCleanup = [userEntity as unknown as Api.TypeInputUser];
     } else {
       userEntity = await client.getInputEntity(peerTarget);
     }
@@ -2198,6 +2465,19 @@ export async function inviteSingleLeadToGroup(params: {
         };
       }
 
+      let memberCountAfter: number | undefined;
+      if (params.checkMemberCountAfter && !params.isBasicGroup) {
+        try {
+          const full = await client.invoke(new Api.channels.GetFullChannel({ channel }));
+          const fc = (full as { fullChat?: { participantsCount?: number } }).fullChat;
+          if (typeof fc?.participantsCount === 'number' && fc.participantsCount > 0) {
+            memberCountAfter = fc.participantsCount;
+          }
+        } catch {
+          // ignore if restricted
+        }
+      }
+
       upsertAccount({
         ...account,
         dailyAddsUsed: account.dailyAddsUsed + 1,
@@ -2210,7 +2490,7 @@ export async function inviteSingleLeadToGroup(params: {
         `تمت إضافة ${params.lead.displayName} (${peerTarget}) إلى ${params.targetGroup}`,
         'success'
       );
-      return { status: 'added', message: 'تمت الإضافة بنجاح' };
+      return { status: 'added', message: 'تمت الإضافة بنجاح', memberCountAfter };
     } catch (err) {
       const code = ((err as { errorMessage?: string; message?: string }).errorMessage || '').toUpperCase();
       if (code.includes('USER_PRIVACY_RESTRICTED') && params.dmFallbackOnPrivacy !== false) {
@@ -2228,6 +2508,14 @@ export async function inviteSingleLeadToGroup(params: {
         };
       }
       throw err;
+    } finally {
+      if (importedUsersToCleanup.length > 0) {
+        try {
+          await client.invoke(new Api.contacts.DeleteContacts({ id: importedUsersToCleanup }));
+        } catch {
+          // non-fatal cleanup
+        }
+      }
     }
   });
 }
@@ -2263,19 +2551,74 @@ export async function batchJoinOrLeaveTelegramChat(params: {
   accountIds: string[];
   targetGroup: string;
   action: 'join' | 'leave';
+  minDelayMs?: number;
+  maxDelayMs?: number;
+  minHealthScore?: number;
+  requireProxy?: boolean;
 }) {
+  const uniqueIds = Array.from(new Set(params.accountIds.map((x) => String(x || '').trim()).filter(Boolean)));
+  const maxPerCall = 30;
+  const toProcess = uniqueIds.slice(0, maxPerCall);
+  const truncatedCount = Math.max(0, uniqueIds.length - toProcess.length);
+  const minDelay = Math.max(1500, Number(params.minDelayMs ?? 2500));
+  const maxDelay = Math.max(minDelay + 500, Number(params.maxDelayMs ?? 5000));
+  const minHealth = Math.max(0, Math.min(100, Number(params.minHealthScore ?? 45)));
+
   let successCount = 0;
+  let abortedReason = '';
   const errors: string[] = [];
-  for (const accId of params.accountIds.slice(0, 20)) {
+  const skipped: Array<{ accountId: string; reason: string }> = [];
+
+  for (let i = 0; i < toProcess.length; i += 1) {
+    const accId = toProcess[i];
+    const acc = getAccountById(accId, false);
+    if (!acc) {
+      skipped.push({ accountId: accId, reason: 'الحساب غير موجود' });
+      continue;
+    }
+    if (acc.state === 'FloodWait' || acc.state === 'PeerFlood' || acc.state === 'Banned' || acc.state === 'Session Revoked') {
+      skipped.push({ accountId: accId, reason: `حالة الحساب غير مؤهلة (${acc.state})` });
+      continue;
+    }
+    const accHealth = acc.healthScore ?? 0;
+    if (params.action === 'join' && accHealth < minHealth) {
+      skipped.push({ accountId: accId, reason: `صحة الحساب منخفضة (${accHealth}% < ${minHealth}%)` });
+      continue;
+    }
+    if (params.requireProxy && !acc.proxyId && !acc.residentialProxyMode) {
+      skipped.push({ accountId: accId, reason: 'لا يوجد بروكسي مربوط' });
+      continue;
+    }
+
+    const lockOwner = `batch-jl:${Date.now()}:${i}`;
+    if (!tryAcquireAccountLock(accId, { owner: lockOwner, module: 'adder' })) {
+      skipped.push({ accountId: accId, reason: 'الحساب مشغول بعملية أخرى حالياً' });
+      continue;
+    }
     try {
       await joinOrLeaveTelegramChat({ accountId: accId, targetGroup: params.targetGroup, action: params.action });
       successCount += 1;
-      await new Promise((r) => setTimeout(r, 900));
     } catch (err) {
-      errors.push(err instanceof Error ? err.message : 'فشل');
+      const msg = err instanceof Error ? err.message : 'فشل';
+      const upper = msg.toUpperCase();
+      errors.push(`${acc.phone || accId}: ${msg}`);
+      if (upper.includes('FLOOD_WAIT') || upper.includes('PEER_FLOOD')) {
+        mapTelegramErrorToAccountState(acc, err);
+        abortedReason = upper.includes('PEER_FLOOD')
+          ? `تم إيقاف الدفعة احترازياً بسبب PeerFlood على ${acc.phone}`
+          : `تم إيقاف الدفعة احترازياً بسبب FloodWait على ${acc.phone}`;
+        break;
+      }
+    } finally {
+      releaseAccountLock(accId, lockOwner);
+    }
+
+    if (i < toProcess.length - 1) {
+      const jitter = minDelay + Math.floor(Math.random() * (maxDelay - minDelay));
+      await new Promise((r) => setTimeout(r, jitter));
     }
   }
-  return { successCount, errors };
+  return { successCount, errors, skipped, abortedReason, truncatedCount };
 }
 
 export async function cloneTelegramGroup(params: {
@@ -2444,46 +2787,82 @@ export async function postNeuroCommentOnChannel(params: {
   msgId?: number;
   buildComment: (postText: string) => Promise<string>;
 }) {
-  return withAccountClient(params.accountId, async (client, account) => {
-    const entity = await client.getEntity(params.channel.trim());
-    let targetPostId = params.msgId;
-    let postText = '';
+  // Check channel reputation blacklist before connecting or consuming AI tokens
+  const rep = opsRepo.getChannelReputationByHandle(params.channel);
+  if (rep && String(rep.status) === 'blacklisted') {
+    throw new Error(`القناة (${params.channel}) محظورة تلقائياً في سجل سمعة القنوات لتجاوز عتبة حذف التعليقات.`);
+  }
 
-    if (!targetPostId) {
-      const latest = await client.getMessages(entity, { limit: 1 });
-      if (!latest[0]) throw new Error('لم يتم العثور على منشورات في القناة المحددة.');
-      targetPostId = latest[0].id;
-      postText = latest[0].message || '';
-    } else {
-      const fetched = await client.getMessages(entity, { ids: [targetPostId] });
-      postText = fetched[0]?.message || '';
-    }
+  return runWithAccountLockOrThrow(params.accountId, 'neurocomment', 'dm', () =>
+    withAccountClient(params.accountId, async (client, account) => {
+      if (!account.proxyId && !account.residentialProxyMode) {
+        throw new Error(`الحساب (${account.phone}) غير مربوط ببروكسي — يُمنع التعليق العصبي بدونه.`);
+      }
+      const policy = opsRepo.getHealthPolicy();
+      const breaker = evaluateCircuitBreaker({
+        state: account.state,
+        healthScore: account.healthScore ?? account.trustScore ?? 0,
+        consecutiveErrors: 0,
+        floodWaitsInHour:
+          account.floodWaitLastAt && Date.now() - Date.parse(account.floodWaitLastAt) <= 3_600_000
+            ? (account.floodWaitEvents24h ?? 0)
+            : 0,
+        policy,
+      });
+      if (breaker === 'open') {
+        throw new Error(`قاطع الدائرة مفتوح للحساب (${account.phone}) — تم إيقاف التعليق العصبي لحماية الحساب.`);
+      }
 
-    const discussion = await client.invoke(
-      new Api.messages.GetDiscussionMessage({
-        peer: entity,
-        msgId: targetPostId,
-      })
-    );
-    const discussionMsg = discussion.messages[0];
-    if (!discussionMsg || !discussion.chats[0]) {
-      throw new Error('هذه القناة لا تمتلك مجموعة تعليقات/نقاش مربوطة لهذا المنشور.');
-    }
+      const entity = await client.getEntity(params.channel.trim());
+      let targetPostId = params.msgId;
+      let postText = '';
 
-    const commentText = await params.buildComment(postText);
-    await client.sendMessage(discussion.chats[0], {
-      message: commentText,
-      replyTo: discussionMsg.id,
-    });
-    incrementDailyStat('dms', 1);
-    appendLogEntry(
-      'System',
-      account.phone,
-      `تعليق عصبي (Neurocomment) على منشور #${targetPostId} في ${params.channel}`,
-      'success'
-    );
-    return { postId: targetPostId, commentText };
-  });
+      if (!targetPostId) {
+        const latest = await client.getMessages(entity, { limit: 1 });
+        if (!latest[0]) throw new Error('لم يتم العثور على منشورات في القناة المحددة.');
+        targetPostId = latest[0].id;
+        postText = latest[0].message || '';
+      } else {
+        const fetched = await client.getMessages(entity, { ids: [targetPostId] });
+        postText = fetched[0]?.message || '';
+      }
+
+      const discussion = await client.invoke(
+        new Api.messages.GetDiscussionMessage({
+          peer: entity,
+          msgId: targetPostId,
+        })
+      );
+      const discussionMsg = discussion.messages[0];
+      if (!discussionMsg || !discussion.chats[0]) {
+        throw new Error('هذه القناة لا تمتلك مجموعة تعليقات/نقاش مربوطة لهذا المنشور.');
+      }
+
+      const commentText = await params.buildComment(postText);
+      await client.sendMessage(discussion.chats[0], {
+        message: commentText,
+        replyTo: discussionMsg.id,
+      });
+
+      // Track in channel_reputation instead of polluting DM metrics
+      if (rep?.id) {
+        opsRepo.bumpChannelReputation(String(rep.id), { posted: 1 });
+      } else {
+        opsRepo.upsertChannelReputation({
+          channelHandle: params.channel.trim(),
+          postedCount: 1,
+        });
+      }
+
+      appendLogEntry(
+        'System',
+        account.phone,
+        `تعليق عصبي (Neurocomment) على منشور #${targetPostId} في ${params.channel}`,
+        'success'
+      );
+      return { postId: targetPostId, commentText, comment: commentText };
+    })
+  );
 }
 
 // ==========================================

@@ -55,19 +55,24 @@ import {
   isRoleEligibleForModule,
 } from '../src/engine/accountVaultLogic';
 import {
+  detectOptOutKeyword,
   evaluateCircuitBreaker,
   evaluateDestinationCapacity,
+  isWithinDailyDmCap,
 } from '../src/engine/operationsLogic';
 import {
   DEFAULT_ROTATION_EXCLUSION_RULES,
   DEFAULT_ROTATION_NOTIFICATION_SETTINGS,
   computeAdaptiveDelayState,
   computeEffectiveDailyCap,
+  computeSpeedAdjustedDelayMs,
   detectDeadStalledTasks,
+  detectSilentGhostAdd,
   evaluateDutyCycle,
   evaluateMinorGuardAndConsent,
   parseTelegramInviteError,
   sampleTimingDelayMs,
+  selectSafeRotationDestination,
   shouldAllowRotationNotification,
   shouldForceAccountSwitch,
   type GrowthAccountRole,
@@ -128,6 +133,7 @@ export interface CampaignTaskConfig {
   spintaxTemplate?: string;
   forwardFromChannel?: string;
   forwardMsgId?: number;
+  forwardWithText?: boolean;
   autoJoinTarget?: boolean;
   targetJoinedByAccountIds?: string[];
   leadIds: string[];
@@ -183,6 +189,7 @@ let runnerTimer: ReturnType<typeof setInterval> | null = null;
 let tickLocked = false;
 let lastStallCheckMs = 0;
 const lastRotationNotifMs: Record<string, number> = {};
+const followUpRetryAfterMs = new Map<string, number>();
 let hooks: BackgroundHooks = {};
 
 function maybeNotifyRotation(
@@ -362,10 +369,30 @@ export async function processCampaignTick(): Promise<void> {
             capacityLimit: effectiveLimit,
             rotateAfterMembers: Number(activeDestMatch.rotate_after_members ?? 0),
           });
-          if (!cap.canAdd || (cap.shouldRotate && activeDestMatch.rotate_target_id)) {
-            const nextDest = activeDestMatch.rotate_target_id
-              ? allDests.find((d) => String(d.id) === String(activeDestMatch!.rotate_target_id))
-              : undefined;
+          const destAddsToday = growthRepo.countDestinationAddsToday(String(activeDestMatch.id || cfg.targetGroup));
+          const destDailyCap = Number(activeDestMatch.daily_add_limit ?? 0) > 0
+            ? Math.min(Number(activeDestMatch.daily_add_limit), Math.max(1, growthSettings.pacing.dailyDestinationCap || 150))
+            : Math.max(1, growthSettings.pacing.dailyDestinationCap || 150);
+          const destDailyLimitHit = destAddsToday >= destDailyCap;
+
+          if (!cap.canAdd || destDailyLimitHit || (cap.shouldRotate && activeDestMatch.rotate_target_id)) {
+            const dailyAddsMap = growthRepo.listDestinationAddsTodayMap();
+            const rotCandidates = allDests.map((d) => ({
+              id: String(d.id),
+              handle: String(d.handle || ''),
+              title: String(d.title || ''),
+              can_add_members: d.can_add_members as number | boolean | undefined,
+              member_count: Number(d.member_count ?? 0),
+              capacity: Number(d.capacity_limit ?? 200000),
+              auto_rotate_threshold_pct: Number(d.rotate_after_members ?? 0) > 0 && Number(d.capacity_limit ?? 0) > 0
+                ? Math.min(100, Math.round((Number(d.rotate_after_members) / Number(d.capacity_limit)) * 100))
+                : 95,
+              rotate_target_id: d.rotate_target_id ? String(d.rotate_target_id) : null,
+              daily_add_limit: Number(d.daily_add_limit ?? 0),
+            }));
+            const curCandidate = rotCandidates.find((c) => c.id === String(activeDestMatch!.id));
+            const rotResult = selectSafeRotationDestination(curCandidate, rotCandidates, new Set(), dailyAddsMap);
+            const nextDest = rotResult.next ? allDests.find((d) => String(d.id) === rotResult.next!.id) : undefined;
             if (nextDest && (nextDest.handle || nextDest.title)) {
               const oldTarget = cfg.targetGroup;
               cfg.targetGroup = String(nextDest.handle || nextDest.title);
@@ -374,22 +401,27 @@ export async function processCampaignTick(): Promise<void> {
                 destinationHandle: cfg.targetGroup,
                 action: 'destination_rotated',
                 outcome: 'rotated',
-                detailsAr: `تم تدوير الوجهة تلقائياً من ${oldTarget} إلى ${cfg.targetGroup} (${cap.reasonAr}).`,
+                detailsAr: `تم تدوير الوجهة تلقائياً من ${oldTarget} إلى ${cfg.targetGroup} (${destDailyLimitHit ? `بلوغ السقف اليومي للوجهة ${destAddsToday}/${destDailyCap}` : cap.reasonAr}).`,
               });
               activeDestMatch = nextDest;
-            } else if (!cap.canAdd) {
+            } else if (!cap.canAdd || destDailyLimitHit) {
+              const pauseReason = rotResult.cycleDetected
+                ? rotResult.reasonAr
+                : destDailyLimitHit
+                ? `بلغت الوجهة السقف اليومي للإضافات (${destAddsToday}/${destDailyCap}) ولا توجد وجهة بديلة متاحة.`
+                : cap.reasonAr;
               upsertTask({
                 ...task,
                 status: 'paused',
-                lastEvent: cap.reasonAr,
+                lastEvent: pauseReason,
                 configJson: JSON.stringify(cfg),
               });
               void emitOperationalEvent({
                 eventType: 'destination.capacity_reached',
                 severity: 'warning',
                 category: 'growth',
-                title: `بلوغ سقف سعة الوجهة: ${cfg.targetGroup}`,
-                message: cap.reasonAr,
+                title: `بلوغ حد الوجهة: ${cfg.targetGroup}`,
+                message: pauseReason,
                 entityType: 'task',
                 entityId: task.id,
               });
@@ -406,20 +438,27 @@ export async function processCampaignTick(): Promise<void> {
       if (isLeadBlacklisted(targetLead, unifiedBlacklist, targetScope)) {
         cfg.cursorIndex += 1;
         cfg.skippedCount = (cfg.skippedCount ?? 0) + 1;
-        if (cfg.kind === 'group_add') {
-          growthRepo.addOutcome({
-            taskId: task.id,
-            destinationId: activeDestMatch ? String(activeDestMatch.id) : undefined,
-            destinationHandle: cfg.targetGroup || '',
-            leadId: targetLead.id,
-            targetName: targetLead.displayName,
-            targetHandle: targetLead.username || targetLead.userId,
-            sourceList: cfg.sourceLabel || targetLead.sourceGroup || 'عام',
-            status: 'skipped',
-            errorCode: 'SuppressedDoNotAdd',
-            reasonAr: `محجوب في القائمة السوداء الموحدة (نطاق ${targetScope})`,
-          });
-        }
+        growthRepo.addOutcome({
+          taskId: task.id,
+          destinationId: activeDestMatch ? String(activeDestMatch.id) : undefined,
+          destinationHandle: cfg.targetGroup || '',
+          leadId: targetLead.id,
+          targetName: targetLead.displayName,
+          targetHandle: targetLead.username || targetLead.userId,
+          sourceList: cfg.sourceLabel || targetLead.sourceGroup || 'عام',
+          status: 'skipped',
+          errorCode: 'SuppressedDoNotAdd',
+          reasonAr: `محجوب في القائمة السوداء الموحدة (نطاق ${targetScope})`,
+        });
+        growthRepo.appendAudit({
+          targetId: targetLead.id,
+          targetName: targetLead.displayName,
+          targetHandle: targetLead.username || targetLead.userId,
+          destinationHandle: cfg.targetGroup || '',
+          action: cfg.kind === 'group_add' ? 'invite_skipped' : 'dm_skipped',
+          outcome: 'skipped',
+          detailsAr: `تخطٍ (${targetLead.displayName}): محجوب في القائمة السوداء (${targetScope})`,
+        });
         upsertTask({
           ...task,
           progress: Math.min(task.total, cfg.cursorIndex),
@@ -470,15 +509,29 @@ export async function processCampaignTick(): Promise<void> {
         }
 
         if (cfg.skipPreviouslyFailed ?? growthSettings.defaultFilters.skipPreviouslyFailed) {
-          const prevFailed = growthRepo.getPreviouslyFailedOrRejectedHandles();
+          const prevFailed = growthRepo.getPreviouslyFailedOrRejectedHandles(undefined, cfg.targetGroup);
           const key = (targetLead.username || targetLead.userId || '').trim().toLowerCase().replace(/^@+/, '');
           if (key && prevFailed.has(key)) {
             cfg.cursorIndex += 1;
             cfg.skippedCount = (cfg.skippedCount ?? 0) + 1;
+            processedSet.add(targetLead.id);
+            growthRepo.upsertCheckpoint(task.id, {
+              cursorIndex: cfg.cursorIndex,
+              processedLeadIds: Array.from(processedSet),
+              addedCount: cfg.addedCount ?? 0,
+              skippedCount: cfg.skippedCount ?? 0,
+              failedCount: cfg.failedCount ?? 0,
+              privacyFallbackCount: cfg.privacyFallbackCount ?? 0,
+              lastLeadId: targetLead.id,
+              adaptiveDelayMultiplier: cfg.adaptiveDelayMultiplier ?? 1.0,
+              cleanOpsSinceFlood: cfg.cleanOpsSinceFlood ?? 0,
+              opsSinceLastSwitch: cfg.opsSinceLastSwitch ?? 0,
+              lastWorkerId: cfg.lastWorkerId ?? null,
+            });
             upsertTask({
               ...task,
               progress: Math.min(task.total, cfg.cursorIndex),
-              lastEvent: `تخطٍ (${targetLead.displayName}): مرفوض أو فاشل سابقاً`,
+              lastEvent: `تخطٍ (${targetLead.displayName}): مرفوض أو فاشل سابقاً في هذه الوجهة`,
               configJson: JSON.stringify(cfg),
             });
             continue;
@@ -515,6 +568,10 @@ export async function processCampaignTick(): Promise<void> {
         if (meta.is_retired || meta.paused_in_growth) return false;
         if (meta.peer_flood_until && new Date(meta.peer_flood_until).getTime() > now) return false;
         if (meta.flood_wait_until && new Date(meta.flood_wait_until).getTime() > now) return false;
+        // Enforce active timed rest unconditionally (even when fleet < minFleetSize or dutyCycle disabled)
+        if (meta.duty_rest_until && new Date(meta.duty_rest_until).getTime() > now) return false;
+        // Enforce proxy requirement consistently on BOTH group_add and dm_outreach workers
+        if (!a.proxyId && !a.residentialProxyMode) return false;
 
         // A1: Synced derived growth role check
         const effectiveGrowthRole = deriveGrowthRoleFromAccountRole(a.role);
@@ -549,6 +606,11 @@ export async function processCampaignTick(): Promise<void> {
             isPremium: Boolean(meta.is_premium),
           });
           if (a.dailyAddsUsed >= capInfo.effectiveCap) return false;
+        } else {
+          // Enforce DM daily cap & minimum account age for DM outreach
+          if (!isWithinDailyDmCap(a).allowed) return false;
+          const minDmAgeDays = Math.min(3, Math.max(0, growthSettings.minAccountAgeDays || 0));
+          if (meta.age_days < minDmAgeDays) return false;
         }
         const floodWaitsInHour =
           a.floodWaitLastAt && now - Date.parse(a.floodWaitLastAt) <= 3_600_000 ? (a.floodWaitEvents24h ?? 0) : 0;
@@ -643,7 +705,8 @@ export async function processCampaignTick(): Promise<void> {
         selectionPool,
         task.algorithm || 'weighted-health',
         cfg.workerIndex || 0,
-        cfg.minTrustThreshold ?? growthSettings.minHealthScore ?? 65
+        cfg.minTrustThreshold ?? growthSettings.minHealthScore ?? 65,
+        cfg.kind === 'dm_outreach' ? 'dm' : 'adder'
       );
 
       if (!worker) {
@@ -669,20 +732,20 @@ export async function processCampaignTick(): Promise<void> {
       const delayRange = getModeDelayRange(getExecutionMode());
       const pMin = cfg.kind === 'group_add' ? growthSettings.pacing.pauseBetweenBatchesMinSec : delayRange.minSec;
       const pMax = cfg.kind === 'group_add' ? growthSettings.pacing.pauseBetweenBatchesMaxSec : delayRange.maxSec;
-      // E3: Human-like timing profile sampler
+      // E3: Human-like timing profile sampler — only override profile bounds when profile is 'custom'
       const activeTimingProfile: TimingProfileId = cfg.timingProfile ?? rotationCfg.timingProfile ?? 'normal';
       const baseCooldownMs = sampleTimingDelayMs({
         profile: activeTimingProfile,
-        minSec: activeTimingProfile === 'custom' && rotationCfg.customMinDelaySec ? rotationCfg.customMinDelaySec : pMin,
-        maxSec: activeTimingProfile === 'custom' && rotationCfg.customMaxDelaySec ? rotationCfg.customMaxDelaySec : pMax,
+        minSec: activeTimingProfile === 'custom' ? (rotationCfg.customMinDelaySec ?? pMin) : undefined,
+        maxSec: activeTimingProfile === 'custom' ? (rotationCfg.customMaxDelaySec ?? pMax) : undefined,
         microPauseChancePct: rotationCfg.microPauseChancePct,
         microPauseBonusSec: rotationCfg.microPauseBonusSec,
       });
-      // D4: Adaptive delay multiplier + D10 user speed multiplier
+      // D4: Adaptive delay multiplier + D10 user speed multiplier (higher speed = shorter delay, safely clamped)
       const cfgMaxMult = Math.max(1.0, Math.min(10.0, Number(cfg.adaptiveMaxMultiplier ?? 3.0)));
       const adaptiveMult = Math.max(1.0, Math.min(cfgMaxMult, Number(cfg.adaptiveDelayMultiplier ?? 1.0)));
       const userSpeedMult = Math.max(0.5, Math.min(3.0, Number(cfg.speedMultiplier ?? 1.0)));
-      const cooldownMs = Math.round(baseCooldownMs * adaptiveMult * userSpeedMult);
+      const cooldownMs = computeSpeedAdjustedDelayMs(baseCooldownMs * adaptiveMult, userSpeedMult, 8000);
 
       // A6: Acquire in-memory account busy lock for the duration of this operation
       const lockOwner = `campaign:${task.id}`;
@@ -714,22 +777,42 @@ export async function processCampaignTick(): Promise<void> {
           if (cfg.autoJoinTarget) {
             const joinedSet = new Set(cfg.targetJoinedByAccountIds ?? []);
             if (!joinedSet.has(worker.id)) {
+              let joinOk = false;
               try {
                 await joinOrLeaveTelegramChat({
                   accountId: worker.id,
                   targetGroup: cfg.targetGroup,
                   action: 'join',
                 });
-              } catch {
-                // Non-fatal if already member or private invite already accepted
+                joinOk = true;
+              } catch (joinErr) {
+                const parsedJoin = parseTelegramInviteError(joinErr);
+                if (parsedJoin.code === 'UserAlreadyParticipantError') {
+                  joinOk = true;
+                } else if (parsedJoin.code === 'FloodWaitError' || parsedJoin.code === 'PeerFloodError') {
+                  throw joinErr;
+                } else {
+                  growthRepo.appendAudit({
+                    actorAccountId: worker.id,
+                    actorPhone: worker.phone,
+                    destinationHandle: cfg.targetGroup,
+                    action: 'auto_join_warning',
+                    outcome: 'failed',
+                    errorCode: parsedJoin.code,
+                    detailsAr: `تعذر الانضمام التلقائي قبل الإضافة: ${parsedJoin.messageAr}`,
+                  });
+                }
               }
-              joinedSet.add(worker.id);
-              cfg.targetJoinedByAccountIds = Array.from(joinedSet);
+              if (joinOk) {
+                joinedSet.add(worker.id);
+                cfg.targetJoinedByAccountIds = Array.from(joinedSet);
+              }
             }
           }
 
           const isBasicGroup = String(activeDestMatch?.chat_type ?? '') === 'basic_group';
           const countBefore = activeDestMatch ? Number(activeDestMatch.member_count ?? 0) : undefined;
+          const shouldCheckRealCount = !isBasicGroup && ((cfg.addedCount ?? 0) + 1) % 5 === 0;
           // E5 (Conflict #13): 30s latency switch timeout — marks deferred and switches worker without skipping target
           const opTimeoutSec = Math.max(5, Math.min(180, Math.round(Number(cfg.operationTimeoutSec ?? 30))));
           let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
@@ -744,6 +827,7 @@ export async function processCampaignTick(): Promise<void> {
                 dmFallbackOnPrivacy: cfg.dmFallbackOnPrivacy !== false,
                 isBasicGroup,
                 phoneMode: Boolean(cfg.phoneMode),
+                checkMemberCountAfter: shouldCheckRealCount,
               }),
               new Promise<never>((_, reject) => {
                 timeoutHandle = setTimeout(() => {
@@ -866,6 +950,31 @@ export async function processCampaignTick(): Promise<void> {
             outcomeStatus = 'skipped';
           }
 
+          const realMemberAfter = typeof result.memberCountAfter === 'number' && result.memberCountAfter > 0
+            ? result.memberCountAfter
+            : undefined;
+          if (realMemberAfter !== undefined && activeDestMatch) {
+            growthRepo.updateDestinationExtras(String(activeDestMatch.id), { memberCount: realMemberAfter });
+            if (typeof countBefore === 'number' && countBefore > 0 && (cfg.addedCount ?? 0) >= 5) {
+              const ghost = detectSilentGhostAdd({
+                reportedAddedCount: cfg.addedCount ?? 5,
+                memberCountBefore: countBefore,
+                memberCountAfter: realMemberAfter,
+              });
+              if (ghost.isGhostSuspected) {
+                growthRepo.upsertAccountMeta(worker.id, { paused_in_growth: 1 });
+                growthRepo.appendAudit({
+                  actorAccountId: worker.id,
+                  actorPhone: worker.phone,
+                  destinationHandle: cfg.targetGroup,
+                  action: 'ghost_add_suspected',
+                  outcome: 'paused',
+                  detailsAr: `اشتباه إضافة وهمية (${ghost.lossRatioPct}% فقدان): تم إيقاف الحساب مؤقتاً.`,
+                });
+              }
+            }
+          }
+
           growthRepo.addOutcome({
             taskId: task.id,
             destinationId: activeDestMatch ? String(activeDestMatch.id) : undefined,
@@ -881,7 +990,7 @@ export async function processCampaignTick(): Promise<void> {
             errorCode: result.errorCode as import('../src/engine/growthLogic').GrowthErrorCode | undefined,
             reasonAr: result.message,
             memberCountBefore: countBefore,
-            memberCountAfter: result.status === 'added' && countBefore !== undefined ? countBefore + 1 : countBefore,
+            memberCountAfter: realMemberAfter,
           });
           growthRepo.appendAudit({
             actorAccountId: worker.id,
@@ -936,14 +1045,72 @@ export async function processCampaignTick(): Promise<void> {
             leadDisplayName: targetLead.displayName,
             forwardFromChannel: cfg.forwardFromChannel,
             forwardMsgId: cfg.forwardMsgId,
+            forwardWithText: Boolean(cfg.forwardWithText),
+            skipBlacklistCheck: false,
+            skipLock: true,
           });
           if (targetLead.inDmFallbackQueue) {
             upsertLeads([{ ...targetLead, inDmFallbackQueue: false }]);
           }
+          growthRepo.recordAccountAttempt(worker.id, { resetErrors: true });
+          cfg.consecutiveErrors = 0;
           cfg.cursorIndex += 1;
           cfg.workerIndex = nextIndex;
-          cfg.nextRunAt = Date.now() + cooldownMs;
+          cfg.waveProgressCount = (cfg.waveProgressCount ?? 0) + 1;
+          if (cfg.lastWorkerId === worker.id) {
+            cfg.opsSinceLastSwitch = (cfg.opsSinceLastSwitch ?? 0) + 1;
+          } else {
+            cfg.lastWorkerId = worker.id;
+            cfg.opsSinceLastSwitch = 1;
+          }
+          const dmWaveSize = cfg.waveSize ?? growthSettings.pacing.waveSize;
+          const dmWaveEnabled = cfg.waveModeEnabled ?? growthSettings.pacing.waveModeEnabled;
+          const dmWaveRestMs =
+            dmWaveEnabled && dmWaveSize > 0 && cfg.waveProgressCount >= dmWaveSize
+              ? Math.max(1, cfg.waveRestMinutes ?? growthSettings.pacing.waveRestMinutes) * 60 * 1000
+              : 0;
+          if (dmWaveRestMs > 0) cfg.waveProgressCount = 0;
+          cfg.nextRunAt = Date.now() + (dmWaveRestMs > 0 ? dmWaveRestMs : cooldownMs);
           cfg.addedCount = (cfg.addedCount ?? 0) + 1;
+
+          growthRepo.addOutcome({
+            taskId: task.id,
+            destinationHandle: cfg.targetGroup || '',
+            accountId: worker.id,
+            accountPhone: worker.phone,
+            leadId: targetLead.id,
+            targetName: targetLead.displayName,
+            targetHandle: targetLead.username || targetLead.userId,
+            sourceList: cfg.sourceLabel || targetLead.sourceGroup || 'dm_with_link',
+            consentSource: 'dm_invite_link',
+            status: 'invited',
+            reasonAr: 'أُرسلت رسالة DM تحتوي على رابط الدعوة',
+          });
+          growthRepo.appendAudit({
+            actorAccountId: worker.id,
+            actorPhone: worker.phone,
+            targetId: targetLead.id,
+            targetName: targetLead.displayName,
+            targetHandle: targetLead.username || targetLead.userId,
+            destinationHandle: cfg.targetGroup || '',
+            action: 'dm_invite_link',
+            outcome: 'invited',
+            detailsAr: `أُرسلت رسالة DM إلى ${targetLead.displayName}`,
+          });
+          processedSet.add(targetLead.id);
+          growthRepo.upsertCheckpoint(task.id, {
+            cursorIndex: cfg.cursorIndex,
+            processedLeadIds: Array.from(processedSet),
+            addedCount: cfg.addedCount ?? 0,
+            skippedCount: cfg.skippedCount ?? 0,
+            failedCount: cfg.failedCount ?? 0,
+            privacyFallbackCount: cfg.privacyFallbackCount ?? 0,
+            lastLeadId: targetLead.id,
+            adaptiveDelayMultiplier: cfg.adaptiveDelayMultiplier ?? 1.0,
+            cleanOpsSinceFlood: cfg.cleanOpsSinceFlood ?? 0,
+            opsSinceLastSwitch: cfg.opsSinceLastSwitch ?? 0,
+            lastWorkerId: cfg.lastWorkerId ?? worker.id,
+          });
 
           const doneCount = Math.min(task.total, cfg.cursorIndex);
           const isFinished = cfg.cursorIndex >= cfg.leadIds.length;
@@ -952,7 +1119,7 @@ export async function processCampaignTick(): Promise<void> {
             status: isFinished ? 'completed' : 'running',
             progress: doneCount,
             activeAccountPhone: worker.phone,
-            lastEvent: `أُرسلت رسالة DM إلى ${targetLead.displayName} عبر ${worker.phone}`,
+            lastEvent: `أُرسلت رسالة DM إلى ${targetLead.displayName} عبر ${worker.phone}${dmWaveRestMs > 0 ? ' · استراحة موجة' : ''}`,
             configJson: JSON.stringify(cfg),
           });
         }
@@ -960,10 +1127,12 @@ export async function processCampaignTick(): Promise<void> {
         const parsed = parseTelegramInviteError(err);
         const policyAction = growthSettings.errorPolicies[parsed.code] ?? 'retry';
         cfg.workerIndex = nextIndex;
-        cfg.consecutiveErrors = (cfg.consecutiveErrors ?? 0) + 1;
+        // Only count non-permanent errors toward consecutiveErrors stop limit
+        if (!parsed.permanentSkip) {
+          cfg.consecutiveErrors = (cfg.consecutiveErrors ?? 0) + 1;
+        }
 
         if (parsed.code === 'FloodWaitError') {
-          // D4: +30% adaptive delay capped at 3.0x on FloodWait
           const floodDelay = computeAdaptiveDelayState({
             currentMultiplier: cfg.adaptiveDelayMultiplier ?? 1.0,
             cleanOpsSinceFlood: cfg.cleanOpsSinceFlood ?? 0,
@@ -974,14 +1143,22 @@ export async function processCampaignTick(): Promise<void> {
           });
           cfg.adaptiveDelayMultiplier = floodDelay.multiplier;
           cfg.cleanOpsSinceFlood = 0;
+          const pauseThresholdSec = Math.max(0, Number(growthSettings.pacing.floodWaitPauseThresholdSec ?? 0));
+          const exceedsThreshold = parsed.waitSeconds >= pauseThresholdSec;
           growthRepo.recordAccountAttempt(worker.id, {
-            restricted: true,
+            restricted: exceedsThreshold,
             error: true,
             floodWaitSec: parsed.waitSeconds,
             quarantineThreshold: growthSettings.pacing.quarantineAfterRestrictions,
             autoRetireThreshold: growthSettings.autoRetireAfterRestrictions,
           });
-          upsertAccount({ ...worker, state: 'FloodWait', floodWaitEvents24h: (worker.floodWaitEvents24h ?? 0) + 1 });
+          if (exceedsThreshold) {
+            upsertAccount({ ...worker, state: 'FloodWait', floodWaitEvents24h: (worker.floodWaitEvents24h ?? 0) + 1 });
+          } else {
+            growthRepo.upsertAccountMeta(worker.id, {
+              duty_rest_until: new Date(Date.now() + Math.max(parsed.waitSeconds, 30) * 1000).toISOString(),
+            });
+          }
         } else if (parsed.code === 'PeerFloodError') {
           growthRepo.recordAccountAttempt(worker.id, {
             restricted: true,
@@ -998,10 +1175,21 @@ export async function processCampaignTick(): Promise<void> {
           growthRepo.recordAccountAttempt(worker.id, { error: true });
         }
 
+        // Honor pause_account and quarantine policies for ANY error code
+        if (policyAction === 'pause_account') {
+          growthRepo.upsertAccountMeta(worker.id, { paused_in_growth: 1 });
+        } else if (policyAction === 'quarantine') {
+          growthRepo.upsertAccountMeta(worker.id, {
+            paused_in_growth: 1,
+            excluded_reason: `عزل تلقائي بسبب ${parsed.code}`,
+          });
+          upsertAccount({ ...worker, state: 'Quarantined' });
+        }
+
         if (parsed.permanentSkip || policyAction === 'skip') {
           cfg.cursorIndex += 1;
           cfg.skippedCount = (cfg.skippedCount ?? 0) + 1;
-        } else if (policyAction === 'dm_fallback') {
+        } else if (policyAction === 'dm_fallback' && cfg.kind === 'group_add') {
           upsertLeads([{ ...targetLead, inDmFallbackQueue: true }]);
           // A3: Register in unified blacklist with scope='adder_only' so DM Fallback stays completely unblocked
           const privacyVal = (targetLead.username || targetLead.userId || '').trim();
@@ -1028,40 +1216,41 @@ export async function processCampaignTick(): Promise<void> {
           cfg.privacyFallbackCount = (cfg.privacyFallbackCount ?? 0) + 1;
         } else {
           cfg.failedCount = (cfg.failedCount ?? 0) + 1;
+          if (cfg.kind === 'dm_outreach' && policyAction === 'dm_fallback') {
+            cfg.cursorIndex += 1;
+          }
         }
 
-        if (cfg.kind === 'group_add') {
-          growthRepo.addOutcome({
-            taskId: task.id,
-            destinationId: activeDestMatch ? String(activeDestMatch.id) : undefined,
-            destinationHandle: cfg.targetGroup || '',
-            accountId: worker.id,
-            accountPhone: worker.phone,
-            leadId: targetLead.id,
-            targetName: targetLead.displayName,
-            targetHandle: targetLead.username || targetLead.userId,
-            sourceList: cfg.sourceLabel || targetLead.sourceGroup || 'عام',
-            status: parsed.permanentSkip || policyAction === 'skip' ? 'skipped' : 'failed',
-            errorCode: parsed.code,
-            reasonAr: parsed.messageAr,
-          });
-          growthRepo.appendAudit({
-            actorAccountId: worker.id,
-            actorPhone: worker.phone,
-            targetId: targetLead.id,
-            targetName: targetLead.displayName,
-            targetHandle: targetLead.username || targetLead.userId,
-            destinationHandle: cfg.targetGroup || '',
-            action: 'invite_error',
-            outcome: policyAction,
-            errorCode: parsed.code,
-            detailsAr: parsed.messageAr,
-          });
-        }
+        growthRepo.addOutcome({
+          taskId: task.id,
+          destinationId: activeDestMatch ? String(activeDestMatch.id) : undefined,
+          destinationHandle: cfg.targetGroup || '',
+          accountId: worker.id,
+          accountPhone: worker.phone,
+          leadId: targetLead.id,
+          targetName: targetLead.displayName,
+          targetHandle: targetLead.username || targetLead.userId,
+          sourceList: cfg.sourceLabel || targetLead.sourceGroup || 'عام',
+          status: parsed.permanentSkip || policyAction === 'skip' ? 'skipped' : 'failed',
+          errorCode: parsed.code,
+          reasonAr: parsed.messageAr,
+        });
+        growthRepo.appendAudit({
+          actorAccountId: worker.id,
+          actorPhone: worker.phone,
+          targetId: targetLead.id,
+          targetName: targetLead.displayName,
+          targetHandle: targetLead.username || targetLead.userId,
+          destinationHandle: cfg.targetGroup || '',
+          action: cfg.kind === 'group_add' ? 'invite_error' : 'dm_error',
+          outcome: policyAction,
+          errorCode: parsed.code,
+          detailsAr: parsed.messageAr,
+        });
 
         const shouldStopTask =
           policyAction === 'stop_task' ||
-          cfg.consecutiveErrors >= Math.max(1, growthSettings.pacing.consecutiveErrorsStopLimit);
+          (cfg.consecutiveErrors ?? 0) >= Math.max(1, growthSettings.pacing.consecutiveErrorsStopLimit);
 
         cfg.nextRunAt = Date.now() + (parsed.waitSeconds > 0 && connectedWorkers.length <= 1 ? parsed.waitSeconds * 1000 : cooldownMs);
         upsertTask({
@@ -1079,18 +1268,75 @@ export async function processCampaignTick(): Promise<void> {
       }
     }
 
-    // Multi-step Automatic Follow-Up Sequence Execution (Module 7.2)
+    // Multi-step Automatic Follow-Up Sequence Execution (Module 8.2)
     if (!killSwitch && inWorkHours) {
       const rule = getFollowUpRule();
       if (rule.enabled) {
         const threads = listThreads();
+        const unifiedBl = listBlacklist();
+        const allAccs = listAccounts(false);
+        const healthPolicy = opsRepo.getHealthPolicy();
         for (const t of threads) {
-          const check = shouldSendMultiStepFollowUp(t, rule, now);
-          if (!check.due || !t.accountId || !t.peerId) continue;
+          if (!t.accountId || !t.peerId) continue;
+          const retryAfter = followUpRetryAfterMs.get(t.id) ?? 0;
+          if (now < retryAfter) continue;
+
+          const crmMetaRow = opsRepo.getCrmThreadMetaById(t.id) as {
+            deal_stage?: string;
+            inbox_state?: string;
+            snooze_until?: string | null;
+          } | undefined;
+          const pseudoLead = {
+            userId: t.peerId,
+            username: t.leadUsername || '',
+            displayName: t.leadName || '',
+            bio: '',
+          };
+          const blacklisted = isLeadBlacklisted(pseudoLead, unifiedBl, 'dm');
+          const optOutHit = t.messages.some((m) => m.sender === 'lead' && Boolean(detectOptOutKeyword(m.text)));
+
+          const check = shouldSendMultiStepFollowUp(t, rule, now, {
+            crmMeta: crmMetaRow
+              ? {
+                  dealStage: crmMetaRow.deal_stage,
+                  inboxState: crmMetaRow.inbox_state,
+                  snoozeUntil: crmMetaRow.snooze_until,
+                }
+              : undefined,
+            isBlacklisted: blacklisted,
+            optOutDetected: optOutHit,
+          });
+          if (!check.due) continue;
+
+          const isBot = t.accountId.startsWith('bot-');
+          if (!isBot) {
+            const acc = allAccs.find((a) => a.id === t.accountId);
+            if (!acc || !acc.hasConnectedSession || (!acc.proxyId && !acc.residentialProxyMode)) continue;
+            if (!isWithinDailyDmCap(acc).allowed) continue;
+            const meta = growthRepo.getAccountMeta(acc.id);
+            if (meta.peer_flood_until && new Date(meta.peer_flood_until).getTime() > now) continue;
+            if (meta.flood_wait_until && new Date(meta.flood_wait_until).getTime() > now) continue;
+            const floodWaitsInHour =
+              acc.floodWaitLastAt && now - Date.parse(acc.floodWaitLastAt) <= 3_600_000 ? (acc.floodWaitEvents24h ?? 0) : 0;
+            const breaker = evaluateCircuitBreaker({
+              state: acc.state,
+              healthScore: acc.healthScore ?? acc.trustScore ?? 0,
+              consecutiveErrors: meta.consecutive_errors,
+              floodWaitsInHour,
+              policy: healthPolicy,
+            });
+            if (breaker === 'open') continue;
+            if (isAccountLocked(acc.id)) continue;
+          }
+
+          const followUpLockOwner = `followup:${t.id}`;
+          if (!isBot && !tryAcquireAccountLock(t.accountId, { owner: followUpLockOwner, module: 'dm' })) {
+            continue;
+          }
 
           const text = resolveSpintax(check.message, { الاسم: t.leadName }, now % 13);
           try {
-            if (t.accountId.startsWith('bot-')) {
+            if (isBot) {
               await sendBotReplyMessage(
                 t.accountId,
                 t.peerId,
@@ -1107,8 +1353,10 @@ export async function processCampaignTick(): Promise<void> {
                 threadId: t.id,
                 markFollowUpSent: check.isFinalStep,
                 followUpStep: check.nextStepIndex,
+                skipLock: true,
               });
             }
+            followUpRetryAfterMs.delete(t.id);
             appendLogEntry(
               'System',
               t.accountPhone,
@@ -1116,13 +1364,19 @@ export async function processCampaignTick(): Promise<void> {
               'success'
             );
           } catch (err) {
-            markThreadOutbound(t.id, new Date().toISOString(), check.isFinalStep, check.nextStepIndex);
+            // Do NOT mark failed follow-up step as sent! Apply retry backoff and record account error.
+            followUpRetryAfterMs.set(t.id, now + 30 * 60_000);
+            if (!isBot) {
+              growthRepo.recordAccountAttempt(t.accountId, { error: true });
+            }
             appendLogEntry(
               'System',
               t.accountPhone,
-              `تعذر إرسال المتابعة إلى ${t.leadName}: ${err instanceof Error ? err.message : 'خطأ'}`,
+              `تعذر إرسال المتابعة إلى ${t.leadName} (سيُعاد المحاولة بعد 30 دقيقة): ${err instanceof Error ? err.message : 'خطأ'}`,
               'warning'
             );
+          } finally {
+            if (!isBot) releaseAccountLock(t.accountId, followUpLockOwner);
           }
           break; // 1 follow-up per tick to keep rate-limits safe
         }
@@ -1316,17 +1570,36 @@ export async function processCampaignTick(): Promise<void> {
         }
       }
 
+      // Timezone-aligned Growth daily reset & age_days/invite_day_index rollover
+      try {
+        const rotCfg = getSetting<Partial<RotationRuntimeConfig>>('rotationConfig', DEFAULT_ROTATION_RUNTIME_CONFIG);
+        const tz = rotCfg?.timezone || 'UTC';
+        const localDateKey = new Intl.DateTimeFormat('en-CA', {
+          timeZone: tz,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).format(new Date(now));
+        growthRepo.advanceDailyCountersAndAge(localDateKey);
+      } catch {
+        growthRepo.advanceDailyCountersAndAge(new Date(now).toISOString().slice(0, 10));
+      }
+
       // Periodic Retention Auto-Pruning (every 12h) & Auto-Backup marker
       const lastPruneMs = runtimeNotif.lastRetentionPruneAt ? Date.parse(runtimeNotif.lastRetentionPruneAt) : 0;
       if (!lastPruneMs || now - lastPruneMs >= 12 * 3_600_000) {
         const pruned = opsRepo.pruneExpiredOperationalRows(runtimeNotif.retentionDays);
+        const gSettings = growthRepo.getSettings();
+        const gPruned = growthRepo.pruneOldGrowthRows(gSettings.retentionDays || 90);
         const totalDeleted =
           pruned.deletedAlerts +
           pruned.deletedWebhookDeliveries +
           pruned.deletedProxyChecks +
-          pruned.deletedHealthSnapshots;
+          pruned.deletedHealthSnapshots +
+          gPruned.deletedOutcomes +
+          gPruned.deletedAudit;
         if (totalDeleted > 0) {
-          appendLogEntry('System', 'retention', `تنظيف السجلات المنتهية تلقائياً (أكثر من ${runtimeNotif.retentionDays} يوماً): أُزيل ${totalDeleted} سجل.`, 'info');
+          appendLogEntry('System', 'retention', `تنظيف السجلات المنتهية تلقائياً: أُزيل ${totalDeleted} سجل (منها ${gPruned.deletedOutcomes} نتيجة نمو و${gPruned.deletedAudit} سجل تدقيق).`, 'info');
         }
       }
 

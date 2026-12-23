@@ -226,8 +226,12 @@ export const GrowthDirectInvitePanel: React.FC<Props> = ({
       await onRefreshState();
       setTargetGroup('');
       setDryRunResult(null);
+      setScoredAllocations([]);
+      const fallbackNote = data.fallbackLinkUsed
+        ? ' · تنبيه: تعذر إنشاء رابط دعوة حي جديد واستُخدم رابط بديل.'
+        : '';
       setMsg(
-        `تم إطلاق الحملة (${data.inviteMethod === 'dm_with_link' ? 'مسار DM + رابط' : 'مسار الإضافة'}) بنجاح — ${data.plannedCount} هدف (إزالة تكرار: ${data.duplicatesRemoved ?? 0}).`
+        `تم إطلاق الحملة (${data.inviteMethod === 'dm_with_link' ? 'مسار DM + رابط' : 'مسار الإضافة'}) بنجاح — ${data.plannedCount} هدف (إزالة تكرار: ${data.duplicatesRemoved ?? 0})${fallbackNote}.`
       );
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'فشل إطلاق الحملة.');
@@ -375,7 +379,9 @@ export const GrowthDirectInvitePanel: React.FC<Props> = ({
               { label: 'حارس القاصرين', val: excludeMinorKeywords, set: setExcludeMinorKeywords },
               { label: 'انضمام تلقائي للوجهة', val: autoJoinTarget, set: setAutoJoinTarget },
               { label: 'تحويل الخصوصية لـ DM', val: dmFallbackOnPrivacy, set: setDmFallbackOnPrivacy },
-              { label: 'إضافة بالهاتف (ImportContacts)', val: phoneMode, set: setPhoneMode },
+              ...(inviteMethod !== 'contact_import_add'
+                ? [{ label: 'إضافة بالهاتف (ImportContacts)', val: phoneMode, set: setPhoneMode }]
+                : []),
               { label: `تجاوز عتبة الثقة ${minTrustThreshold}%`, val: bypassTrustGate, set: setBypassTrustGate },
               { label: 'تفعيل وضع الموجات (Waves)', val: waveModeEnabled, set: setWaveModeEnabled },
             ].map((item) => (
@@ -385,6 +391,11 @@ export const GrowthDirectInvitePanel: React.FC<Props> = ({
               </label>
             ))}
           </div>
+          {bypassTrustGate && (
+            <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-900 font-semibold">
+              تحذير أمني: تجاوز عتبة الثقة ({minTrustThreshold}%) متاح للمالك والمدير فقط ويُسجَّل في سجل التدقيق؛ يرفع احتمال تقييد الحسابات منخفضة الصحة.
+            </div>
+          )}
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-2 border-t border-slate-200/80">
             <label className="space-y-1">
               <span>عتبة الثقة الدنيا (%)</span>

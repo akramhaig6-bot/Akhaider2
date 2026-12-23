@@ -791,8 +791,9 @@ export const GrowthBoostView: React.FC<GrowthBoostViewProps> = ({
 
               <button
                 type="button"
-                disabled={jlBusy || connectedAccounts.length === 0 || !jlTarget.trim()}
+                disabled={jlBusy || connectedAccounts.filter((a) => a.state === 'Active' || a.state === 'Warming').length === 0 || !jlTarget.trim()}
                 onClick={async () => {
+                  const eligible = connectedAccounts.filter((a) => a.state === 'Active' || a.state === 'Warming');
                   setJlBusy(true);
                   setJlError('');
                   setJlStatus('');
@@ -801,7 +802,7 @@ export const GrowthBoostView: React.FC<GrowthBoostViewProps> = ({
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
-                        accountIds: connectedAccounts.map((a) => a.id),
+                        accountIds: eligible.map((a) => a.id),
                         targetGroup: jlTarget.trim(),
                         action: 'join',
                       }),
@@ -809,7 +810,13 @@ export const GrowthBoostView: React.FC<GrowthBoostViewProps> = ({
                     const data = await res.json();
                     if (!res.ok) throw new Error(data.error || 'فشل الانضمام الجماعي.');
                     await onRefreshState();
-                    setJlStatus(`تم انضمام ${data.successCount ?? 0} من أصل ${connectedAccounts.length} جلسة بنجاح.`);
+                    const skippedCount = Array.isArray(data.skipped) ? data.skipped.length : 0;
+                    setJlStatus(
+                      `تم انضمام ${data.successCount ?? 0} من أصل ${eligible.length} حساب مؤهل.` +
+                        (skippedCount > 0 ? ` · متخطّى: ${skippedCount}` : '') +
+                        (data.truncatedCount > 0 ? ` · مقتطع: ${data.truncatedCount}` : '') +
+                        (data.abortedReason ? ` · ${data.abortedReason}` : '')
+                    );
                   } catch (err) {
                     setJlError(err instanceof Error ? err.message : 'فشل الانضمام الجماعي.');
                   } finally {
@@ -819,13 +826,14 @@ export const GrowthBoostView: React.FC<GrowthBoostViewProps> = ({
                 className="min-h-[44px] px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
               >
                 <Users className="w-4 h-4" />
-                <span>انضمام جماعي بكل الجلسات ({connectedAccounts.length})</span>
+                <span>انضمام جماعي بالحسابات المؤهلة ({connectedAccounts.filter((a) => a.state === 'Active' || a.state === 'Warming').length})</span>
               </button>
 
               <button
                 type="button"
-                disabled={jlBusy || connectedAccounts.length === 0 || !jlTarget.trim()}
+                disabled={jlBusy || connectedAccounts.filter((a) => a.state === 'Active' || a.state === 'Warming').length === 0 || !jlTarget.trim()}
                 onClick={async () => {
+                  const eligible = connectedAccounts.filter((a) => a.state === 'Active' || a.state === 'Warming');
                   setJlBusy(true);
                   setJlError('');
                   setJlStatus('');
@@ -834,7 +842,7 @@ export const GrowthBoostView: React.FC<GrowthBoostViewProps> = ({
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
-                        accountIds: connectedAccounts.map((a) => a.id),
+                        accountIds: eligible.map((a) => a.id),
                         targetGroup: jlTarget.trim(),
                         action: 'leave',
                       }),
@@ -842,7 +850,10 @@ export const GrowthBoostView: React.FC<GrowthBoostViewProps> = ({
                     const data = await res.json();
                     if (!res.ok) throw new Error(data.error || 'فشلت المغادرة الجماعية.');
                     await onRefreshState();
-                    setJlStatus(`تمت مغادرة ${data.successCount ?? 0} جلسة بنجاح.`);
+                    setJlStatus(
+                      `تمت مغادرة ${data.successCount ?? 0} جلسة بنجاح.` +
+                        (data.abortedReason ? ` · ${data.abortedReason}` : '')
+                    );
                   } catch (err) {
                     setJlError(err instanceof Error ? err.message : 'فشلت المغادرة الجماعية.');
                   } finally {
@@ -860,7 +871,7 @@ export const GrowthBoostView: React.FC<GrowthBoostViewProps> = ({
           </div>
         </div>
       )}
-      <GrowthHubExtensionsPanel accounts={accounts} botTokens={botTokens} />
+      {subModule !== 'auto-join-leave' && <GrowthHubExtensionsPanel accounts={accounts} botTokens={botTokens} />}
     </div>
   );
 };

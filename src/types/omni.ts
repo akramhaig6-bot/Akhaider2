@@ -423,6 +423,11 @@ export interface InboxThread {
   followUpStep?: number;
   notes?: string;
   messages: InboxMessage[];
+  followUpPaused?: boolean;
+  hasMedia?: boolean;
+  lastMediaType?: string;
+  autoReplyCount?: number;
+  lastAutoReplyAt?: string;
 }
 
 export interface LiveTask {
@@ -487,11 +492,17 @@ export interface FollowUpRule {
   delayHours: number;
   message: string;
   steps?: FollowUpStep[];
+  stopOnReply?: boolean;
+  stopOnOptOut?: boolean;
+  stopOnCrmClosed?: boolean;
+  perAccountDailyCap?: number;
 }
 
 export interface AutoResponderRule {
   enabled: boolean;
   promptContext: string;
+  maxRepliesPerThread?: number;
+  cooldownMinutes?: number;
 }
 
 export interface AutoWarmerConfig {

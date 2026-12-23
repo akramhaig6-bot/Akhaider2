@@ -35,6 +35,12 @@ export function resolveApiModuleRequirement(methodRaw: string, rawPath: string):
   if (path.startsWith('/platform/') || path === '/platform') {
     return { moduleId: 'platform', level };
   }
+  if (path === '/settings/followup') {
+    return { moduleId: 'messaging', level };
+  }
+  if (path === '/settings/auto-responder') {
+    return { moduleId: 'inbox', level };
+  }
   if (path.startsWith('/settings/') || path.startsWith('/system/') || path.startsWith('/backup/')) {
     return { moduleId: 'platform', level };
   }

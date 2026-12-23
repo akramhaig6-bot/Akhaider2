@@ -217,8 +217,20 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
     return getAccountMeta(accountId, workspaceId);
   }
 
-  function recordAccountAttempt(accountId: string, opts: { restricted?: boolean; error?: boolean; resetErrors?: boolean; floodWaitSec?: number; peerFloodHours?: number; autoRetireThreshold?: number; quarantineThreshold?: number }): GrowthAccountMetaRow {
-    const cur = getAccountMeta(accountId);
+  function recordAccountAttempt(
+    accountId: string,
+    opts: {
+      restricted?: boolean;
+      error?: boolean;
+      resetErrors?: boolean;
+      floodWaitSec?: number;
+      peerFloodHours?: number;
+      autoRetireThreshold?: number;
+      quarantineThreshold?: number;
+    },
+    workspaceId?: string
+  ): GrowthAccountMetaRow {
+    const cur = getAccountMeta(accountId, workspaceId);
     const sameDay = cur.attempts_date === todayKey();
     const attemptsToday = (sameDay ? cur.attempts_today : 0) + 1;
     const restrictionCount = cur.restriction_count + (opts.restricted ? 1 : 0);
@@ -228,16 +240,20 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
     const peerFloodUntil = opts.peerFloodHours && opts.peerFloodHours > 0 ? new Date(now + opts.peerFloodHours * 3600 * 1000).toISOString() : cur.peer_flood_until;
     const isRetired = opts.autoRetireThreshold && restrictionCount >= opts.autoRetireThreshold ? 1 : cur.is_retired;
     const pausedInGrowth = (opts.quarantineThreshold && restrictionCount >= opts.quarantineThreshold) || (opts.peerFloodHours && opts.peerFloodHours > 0) ? 1 : cur.paused_in_growth;
-    return upsertAccountMeta(accountId, {
-      attempts_today: attemptsToday,
-      attempts_date: todayKey(),
-      restriction_count: restrictionCount,
-      consecutive_errors: consecutiveErrors,
-      flood_wait_until: floodWaitUntil,
-      peer_flood_until: peerFloodUntil,
-      is_retired: isRetired,
-      paused_in_growth: pausedInGrowth,
-    });
+    return upsertAccountMeta(
+      accountId,
+      {
+        attempts_today: attemptsToday,
+        attempts_date: todayKey(),
+        restriction_count: restrictionCount,
+        consecutive_errors: consecutiveErrors,
+        flood_wait_until: floodWaitUntil,
+        peer_flood_until: peerFloodUntil,
+        is_retired: isRetired,
+        paused_in_growth: pausedInGrowth,
+      },
+      workspaceId
+    );
   }
 
   // ---------------- Target Outcomes & Retention ----------------
@@ -267,16 +283,17 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
       input.reasonAr ?? '',
       input.memberCountBefore ?? null,
       input.memberCountAfter ?? null,
-      input.retainedDay1 === undefined ? (input.status === 'added' ? 1 : null) : input.retainedDay1 ? 1 : 0,
-      input.retainedDay7 === undefined ? (input.status === 'added' ? 1 : null) : input.retainedDay7 ? 1 : 0
+      // Default to NULL (pending D1/D7 check) instead of falsely claiming 100% retention
+      input.retainedDay1 === undefined ? null : input.retainedDay1 ? 1 : 0,
+      input.retainedDay7 === undefined ? null : input.retainedDay7 ? 1 : 0
     );
     return id;
   }
 
-  function listOutcomes(limit = 300, workspaceId?: string): Array<Record<string, unknown>> {
+  function listOutcomes(limit = 500, workspaceId?: string): Array<Record<string, unknown>> {
     return db
       .prepare('SELECT * FROM growth_target_outcomes WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?')
-      .all(ws(workspaceId), Math.max(10, Math.min(2000, limit))) as Array<Record<string, unknown>>;
+      .all(ws(workspaceId), Math.max(10, Math.min(5000, limit))) as Array<Record<string, unknown>>;
   }
 
   function updateOutcomeRetention(id: string, patch: { retainedDay1?: boolean; retainedDay7?: boolean; leftAt?: string | null; reportedFlag?: boolean }, workspaceId?: string): boolean {
@@ -303,15 +320,60 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
     return true;
   }
 
-  function getPreviouslyFailedOrRejectedHandles(workspaceId?: string): Set<string> {
+  function getPreviouslyFailedOrRejectedHandles(workspaceId?: string, destinationHandle?: string): Set<string> {
+    const destNorm = String(destinationHandle || '').trim().toLowerCase().replace(/^@+/, '');
+    const wid = ws(workspaceId);
+    const rows = destNorm
+      ? (db
+          .prepare(
+            `SELECT target_handle FROM growth_target_outcomes
+             WHERE workspace_id = ?
+             AND LOWER(REPLACE(destination_handle, '@', '')) = ?
+             AND status IN ('rejected','failed','skipped','closed')
+             AND error_code NOT IN ('SoftFailError','FloodWaitError','PeerFloodError','UnknownError')`
+          )
+          .all(wid, destNorm) as Array<{ target_handle: string }>)
+      : (db
+          .prepare(
+            `SELECT target_handle FROM growth_target_outcomes
+             WHERE workspace_id = ? AND status IN ('rejected','failed','skipped','closed')
+             AND error_code NOT IN ('SoftFailError','FloodWaitError','PeerFloodError','UnknownError')`
+          )
+          .all(wid) as Array<{ target_handle: string }>);
+    return new Set(rows.map((r) => String(r.target_handle || '').trim().toLowerCase().replace(/^@+/, '')).filter(Boolean));
+  }
+
+  function countDestinationAddsToday(destinationIdOrHandle: string, workspaceId?: string): number {
+    const norm = String(destinationIdOrHandle || '').trim().toLowerCase().replace(/^@+/, '');
+    if (!norm) return 0;
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM growth_target_outcomes
+         WHERE workspace_id = ?
+         AND status = 'added'
+         AND date(created_at) = date('now')
+         AND (LOWER(COALESCE(destination_id, '')) = ? OR LOWER(REPLACE(destination_handle, '@', '')) = ?)`
+      )
+      .get(ws(workspaceId), norm, norm) as { c?: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  function listDestinationAddsTodayMap(workspaceId?: string): Record<string, number> {
     const rows = db
       .prepare(
-        `SELECT target_handle FROM growth_target_outcomes
-         WHERE workspace_id = ? AND status IN ('rejected','failed','skipped','closed')
-         AND error_code NOT IN ('SoftFailError','FloodWaitError','PeerFloodError','UnknownError')`
+        `SELECT destination_id, destination_handle, COUNT(*) AS c
+         FROM growth_target_outcomes
+         WHERE workspace_id = ? AND status = 'added' AND date(created_at) = date('now')
+         GROUP BY destination_id, destination_handle`
       )
-      .all(ws(workspaceId)) as Array<{ target_handle: string }>;
-    return new Set(rows.map((r) => String(r.target_handle || '').trim().toLowerCase().replace(/^@+/, '')).filter(Boolean));
+      .all(ws(workspaceId)) as Array<{ destination_id: string | null; destination_handle: string; c: number }>;
+    const map: Record<string, number> = {};
+    for (const r of rows) {
+      if (r.destination_id) map[r.destination_id] = (map[r.destination_id] ?? 0) + Number(r.c ?? 0);
+      const h = String(r.destination_handle || '').trim();
+      if (h) map[h] = (map[h] ?? 0) + Number(r.c ?? 0);
+    }
+    return map;
   }
 
   // ---------------- Audit Log ----------------
@@ -340,10 +402,10 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
     return id;
   }
 
-  function listAuditLog(limit = 200, workspaceId?: string): Array<Record<string, unknown>> {
+  function listAuditLog(limit = 300, workspaceId?: string): Array<Record<string, unknown>> {
     return db
       .prepare('SELECT * FROM growth_audit_log WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?')
-      .all(ws(workspaceId), Math.max(10, Math.min(1000, limit))) as Array<Record<string, unknown>>;
+      .all(ws(workspaceId), Math.max(10, Math.min(3000, limit))) as Array<Record<string, unknown>>;
   }
 
   // ---------------- Extended Destination Metadata ----------------
@@ -416,6 +478,7 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
       forcedSubChannel?: string;
       status?: string;
       telegramManaged?: boolean;
+      destinationHandle?: string;
       url?: string;
     },
     workspaceId?: string
@@ -428,7 +491,7 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
       `UPDATE invite_links SET
         label = ?, source_tag = ?, member_limit = ?, expires_at = ?, requires_approval = ?,
         is_primary = ?, campaign_tag = ?, channel_tag = ?, rotate_every_hours = ?,
-        forced_sub_channel = ?, status = ?, telegram_managed = ?, url = ?
+        forced_sub_channel = ?, status = ?, telegram_managed = ?, destination_handle = ?, url = ?
        WHERE id = ? AND workspace_id = ?`
     ).run(
       patch.label ?? String(cur.label),
@@ -443,6 +506,7 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
       patch.forcedSubChannel ?? String(cur.forced_sub_channel ?? ''),
       patch.status ?? String(cur.status ?? 'active'),
       patch.telegramManaged === undefined ? Number(cur.telegram_managed ?? 0) : patch.telegramManaged ? 1 : 0,
+      patch.destinationHandle ?? String(cur.destination_handle ?? ''),
       patch.url ?? String(cur.url),
       id,
       ws(workspaceId)
@@ -530,13 +594,53 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
     return id;
   }
 
+  function updateMethodCampaign(
+    id: string,
+    patch: {
+      title?: string;
+      status?: string;
+      targetCount?: number;
+      convertedCount?: number;
+      rotateEveryHours?: number;
+      sourceTag?: string;
+      destinationId?: string | null;
+      notes?: string;
+    },
+    workspaceId?: string
+  ): boolean {
+    const wid = ws(workspaceId);
+    const cur = db
+      .prepare('SELECT * FROM growth_method_campaigns WHERE id = ? AND workspace_id = ?')
+      .get(id, wid) as Record<string, unknown> | undefined;
+    if (!cur) return false;
+    db.prepare(
+      `UPDATE growth_method_campaigns SET
+        title = ?, status = ?, target_count = ?, converted_count = ?,
+        rotate_every_hours = ?, source_tag = ?, destination_id = ?, notes = ?
+       WHERE id = ? AND workspace_id = ?`
+    ).run(
+      patch.title !== undefined ? patch.title.trim() || String(cur.title) : String(cur.title),
+      patch.status ?? String(cur.status ?? 'active'),
+      patch.targetCount !== undefined ? Math.max(0, Number(patch.targetCount)) : Number(cur.target_count ?? 0),
+      patch.convertedCount !== undefined ? Math.max(0, Number(patch.convertedCount)) : Number(cur.converted_count ?? 0),
+      patch.rotateEveryHours !== undefined ? Math.max(0, Number(patch.rotateEveryHours)) : Number(cur.rotate_every_hours ?? 0),
+      patch.sourceTag !== undefined ? patch.sourceTag : String(cur.source_tag ?? ''),
+      patch.destinationId === undefined ? (cur.destination_id as string | null) : patch.destinationId,
+      patch.notes !== undefined ? patch.notes : String(cur.notes ?? ''),
+      id,
+      wid
+    );
+    notifyStateChanged();
+    return true;
+  }
+
   function deleteMethodCampaign(id: string, workspaceId?: string): void {
     db.prepare('DELETE FROM growth_method_campaigns WHERE id = ? AND workspace_id = ?').run(id, ws(workspaceId));
     notifyStateChanged();
   }
 
   // ---------------- D1: Campaign Checkpoints ----------------
-  function getCheckpoint(taskId: string): {
+  function getCheckpoint(taskId: string, workspaceId?: string): {
     task_id: string;
     cursor_index: number;
     processed_lead_ids: string[];
@@ -553,7 +657,7 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
   } | null {
     const row = db
       .prepare('SELECT * FROM campaign_checkpoints WHERE task_id = ? AND workspace_id = ?')
-      .get(taskId, ws()) as Record<string, unknown> | undefined;
+      .get(taskId, ws(workspaceId)) as Record<string, unknown> | undefined;
     if (!row) return null;
     let processed: string[] = [];
     try {
@@ -671,10 +775,134 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
       .prepare(
         `UPDATE growth_account_meta SET attempts_today = 0, consecutive_errors = 0, attempts_date = ?, updated_at = datetime('now') WHERE workspace_id = ?`
       )
-      .run(todayKey(), ws(workspaceId));
-    db.prepare(`UPDATE accounts SET dailyAddsUsed = 0, dailyDmsUsed = 0 WHERE workspace_id = ?`).run(ws(workspaceId));
+      .run(todayKey(), wid);
+    db.prepare(`UPDATE accounts SET dailyAddsUsed = 0, dailyDmsUsed = 0 WHERE workspace_id = ?`).run(wid);
     notifyStateChanged();
     return Number(r.changes ?? 0);
+  }
+
+  /** Timezone-aligned once-per-day counter reset + invite_day_index/age_days increment */
+  function advanceDailyCountersAndAge(localDateKey: string, workspaceId?: string): { ran: boolean; accountsUpdated: number } {
+    const wid = ws(workspaceId);
+    const existing = db
+      .prepare('SELECT last_daily_reset_key FROM growth_settings WHERE workspace_id = ?')
+      .get(wid) as { last_daily_reset_key?: string } | undefined;
+    if (existing?.last_daily_reset_key === localDateKey) {
+      return { ran: false, accountsUpdated: 0 };
+    }
+    const r = db
+      .prepare(
+        `UPDATE growth_account_meta
+         SET attempts_today = 0,
+             consecutive_errors = 0,
+             attempts_date = ?,
+             invite_day_index = invite_day_index + 1,
+             age_days = age_days + 1,
+             updated_at = datetime('now')
+         WHERE workspace_id = ?`
+      )
+      .run(localDateKey, wid);
+    db.prepare(`UPDATE accounts SET dailyAddsUsed = 0, dailyDmsUsed = 0 WHERE workspace_id = ?`).run(wid);
+    db.prepare(
+      `INSERT INTO growth_settings (workspace_id, settings_json, last_daily_reset_key, updated_at)
+       VALUES (?, ?, ?, datetime('now'))
+       ON CONFLICT(workspace_id) DO UPDATE SET last_daily_reset_key = excluded.last_daily_reset_key, updated_at = datetime('now')`
+    ).run(wid, JSON.stringify(getSettings(wid)), localDateKey);
+    appendAudit(
+      {
+        action: 'daily_auto_reset',
+        outcome: 'success',
+        detailsAr: `تصفير يومي تلقائي وتحديث عمر الحسابات ليوم ${localDateKey} (${Number(r.changes ?? 0)} حساب).`,
+      },
+      wid
+    );
+    notifyStateChanged();
+    return { ran: true, accountsUpdated: Number(r.changes ?? 0) };
+  }
+
+  /** Prune old outcomes and audit rows according to retentionDays policy */
+  function pruneOldGrowthRows(retentionDays: number, workspaceId?: string): { deletedOutcomes: number; deletedAudit: number } {
+    const safeDays = Math.max(7, Math.min(730, Math.floor(retentionDays || 90)));
+    const wid = ws(workspaceId);
+    const outRes = db
+      .prepare(`DELETE FROM growth_target_outcomes WHERE workspace_id = ? AND created_at < datetime('now', ?)`)
+      .run(wid, `-${safeDays} days`);
+    const audRes = db
+      .prepare(`DELETE FROM growth_audit_log WHERE workspace_id = ? AND created_at < datetime('now', ?)`)
+      .run(wid, `-${safeDays} days`);
+    return {
+      deletedOutcomes: Number(outRes.changes ?? 0),
+      deletedAudit: Number(audRes.changes ?? 0),
+    };
+  }
+
+  /** SQL-aggregated analytics with optional date window (never silently truncated at 500) */
+  function getAggregatedAnalytics(workspaceId?: string, days?: number | 'all'): {
+    totalOutcomes: number;
+    addedCount: number;
+    failedCount: number;
+    skippedCount: number;
+    privacyFallbackCount: number;
+    pendingD1Count: number;
+    pendingD7Count: number;
+    byDay: Array<{ day: string; added: number; failed: number; total: number }>;
+    byErrorCode: Array<{ errorCode: string; count: number }>;
+  } {
+    const wid = ws(workspaceId);
+    const useWindow = typeof days === 'number' && Number.isFinite(days) && days > 0;
+    const whereClause = useWindow
+      ? `WHERE workspace_id = ? AND created_at >= datetime('now', ?)`
+      : `WHERE workspace_id = ?`;
+    const params = useWindow ? [wid, `-${Math.floor(days)} days`] : [wid];
+
+    const summary = db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN status = 'added' THEN 1 ELSE 0 END) AS added,
+           SUM(CASE WHEN status IN ('failed', 'rejected') THEN 1 ELSE 0 END) AS failed,
+           SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped,
+           SUM(CASE WHEN status = 'privacy_fallback' THEN 1 ELSE 0 END) AS privacy_fb,
+           SUM(CASE WHEN status = 'added' AND retained_day1 IS NULL AND left_at IS NULL THEN 1 ELSE 0 END) AS pending_d1,
+           SUM(CASE WHEN status = 'added' AND retained_day7 IS NULL AND left_at IS NULL THEN 1 ELSE 0 END) AS pending_d7
+         FROM growth_target_outcomes ${whereClause}`
+      )
+      .get(...params) as Record<string, number> | undefined;
+
+    const byDay = db
+      .prepare(
+        `SELECT
+           substr(created_at, 1, 10) AS day,
+           SUM(CASE WHEN status = 'added' THEN 1 ELSE 0 END) AS added,
+           SUM(CASE WHEN status IN ('failed', 'rejected') THEN 1 ELSE 0 END) AS failed,
+           COUNT(*) AS total
+         FROM growth_target_outcomes ${whereClause}
+         GROUP BY substr(created_at, 1, 10)
+         ORDER BY day ASC`
+      )
+      .all(...params) as Array<{ day: string; added: number; failed: number; total: number }>;
+
+    const byErrorCode = db
+      .prepare(
+        `SELECT COALESCE(error_code, 'UnknownError') AS errorCode, COUNT(*) AS count
+         FROM growth_target_outcomes ${whereClause} AND status IN ('failed', 'rejected', 'skipped', 'privacy_fallback')
+         GROUP BY COALESCE(error_code, 'UnknownError')
+         ORDER BY count DESC
+         LIMIT 20`
+      )
+      .all(...params) as Array<{ errorCode: string; count: number }>;
+
+    return {
+      totalOutcomes: Number(summary?.total ?? 0),
+      addedCount: Number(summary?.added ?? 0),
+      failedCount: Number(summary?.failed ?? 0),
+      skippedCount: Number(summary?.skipped ?? 0),
+      privacyFallbackCount: Number(summary?.privacy_fb ?? 0),
+      pendingD1Count: Number(summary?.pending_d1 ?? 0),
+      pendingD7Count: Number(summary?.pending_d7 ?? 0),
+      byDay: byDay.map((r) => ({ day: String(r.day || ''), added: Number(r.added || 0), failed: Number(r.failed || 0), total: Number(r.total || 0) })),
+      byErrorCode: byErrorCode.map((r) => ({ errorCode: String(r.errorCode || ''), count: Number(r.count || 0) })),
+    };
   }
 
   return {
@@ -686,11 +914,16 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
     recordAccountAttempt,
     reorderAccountQueue,
     resetAccountMetaCounters,
+    advanceDailyCountersAndAge,
+    pruneOldGrowthRows,
     addOutcome,
     listOutcomes,
     listFailedOutcomes,
     updateOutcomeRetention,
     getPreviouslyFailedOrRejectedHandles,
+    countDestinationAddsToday,
+    listDestinationAddsTodayMap,
+    getAggregatedAnalytics,
     appendAudit,
     listAuditLog,
     updateDestinationExtras,
@@ -700,6 +933,7 @@ export function createGrowthRepository({ db, getCurrentWorkspaceId, notifyStateC
     upsertDestinationRule,
     listMethodCampaigns,
     addMethodCampaign,
+    updateMethodCampaign,
     deleteMethodCampaign,
     getCheckpoint,
     upsertCheckpoint,

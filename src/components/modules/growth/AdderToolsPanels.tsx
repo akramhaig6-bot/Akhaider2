@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { BarChart3, Download, Printer, RotateCcw, ShieldBan, Zap } from 'lucide-react';
+import { BarChart3, Download, RotateCcw, ShieldBan, Zap } from 'lucide-react';
 import { apiFetch, downloadAuthenticatedFile } from '../../../lib/apiClient';
-import type { AdderAnalyticsSummary, InviteMethodMode } from '../../../engine/growthLogic';
+import { isRetryableInviteError, type AdderAnalyticsSummary, type InviteMethodMode } from '../../../engine/growthLogic';
 import type { TelegramAccount } from '../../../types/omni';
 
 // ============================================================================
@@ -38,7 +38,12 @@ export const DirectSmartInviteEphemeralPanel: React.FC<{
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || 'تعذر تنفيذ الدعوة السريعة.');
       setResults(data.results ?? []);
-      setMsg(`اكتملت الدعوة المؤقتة (${(data.results ?? []).length} هدف، تكرار محذوف: ${data.duplicatesRemoved ?? 0}).`);
+      const extraNotes: string[] = [];
+      if (data.truncatedCount > 0) extraNotes.push(`تم اقتصاص ${data.truncatedCount} هدف لتجاوز الحد الأقصى الآمن (25 هدفاً للدفعة)`);
+      if (data.abortedReason) extraNotes.push(`توقفت الدفعة وقائياً: ${data.abortedReason}`);
+      setMsg(
+        `اكتملت الدعوة المؤقتة (${(data.results ?? []).length} هدف، تكرار محذوف: ${data.duplicatesRemoved ?? 0})${extraNotes.length ? ` · ${extraNotes.join(' · ')}` : ''}.`
+      );
       await onRefreshState();
     } catch (e) {
       setMsg(e instanceof Error ? e.message : 'فشلت العملية.');
@@ -98,6 +103,9 @@ export const DirectSmartInviteEphemeralPanel: React.FC<{
         placeholder={'@user1\n@user2\n+966500000000'}
         className="w-full p-2.5 rounded-lg border border-slate-300 font-mono-tabular text-left"
       />
+      <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+        حد أمان الدفعة الفورية: بحد أقصى <strong>25 هدفاً</strong> لكل تشغيل مع تأخير عشوائي 2.5–5 ثوانٍ وإيقاف وقائي فوري عند FloodWait أو PeerFlood.
+      </div>
       <div className="flex flex-wrap items-center gap-3">
         <button
           type="button"
@@ -107,14 +115,24 @@ export const DirectSmartInviteEphemeralPanel: React.FC<{
         >
           {busy ? 'جاري التنفيذ...' : 'تنفيذ دعوة فورية مؤقتة'}
         </button>
-        {msg && <span className="text-slate-700 font-semibold">{msg}</span>}
+        {msg && <span className="text-slate-800 font-semibold">{msg}</span>}
       </div>
       {results.length > 0 && (
         <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-40 overflow-y-auto">
           {results.map((res, i) => (
             <div key={`${res.target}-${i}`} className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]">
               <span className="font-mono-tabular font-semibold">{res.target}</span>
-              <span className="text-slate-600">{res.message}</span>
+              <span
+                className={`font-semibold ${
+                  res.status === 'added' || res.status === 'sent'
+                    ? 'text-emerald-700'
+                    : res.status === 'skipped'
+                    ? 'text-amber-700'
+                    : 'text-rose-700'
+                }`}
+              >
+                {res.message}
+              </span>
             </div>
           ))}
         </div>
@@ -130,15 +148,35 @@ export const FailedTargetsManagerPanel: React.FC<{ onRefreshState?: () => Promis
   const [failed, setFailed] = useState<Array<Record<string, unknown>>>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [useDifferentAccounts, setUseDifferentAccounts] = useState(true);
+  const [searchQ, setSearchQ] = useState('');
+  const [errorFilter, setErrorFilter] = useState<'all' | 'retryable' | 'permanent'>('all');
   const [msg, setMsg] = useState('');
 
   const load = async () => {
-    const r = await apiFetch('/api/growth-hub/failed-targets');
-    if (r.ok) setFailed((await r.json()).failed ?? []);
+    try {
+      const r = await apiFetch('/api/growth-hub/failed-targets');
+      if (r.ok) setFailed((await r.json()).failed ?? []);
+      else setMsg('تعذر تحميل قائمة الأهداف الفاشلة.');
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : 'تعذر الاتصال بالخادم.');
+    }
   };
   useEffect(() => {
     void load();
   }, []);
+
+  const filteredFailed = failed.filter((o) => {
+    const code = String(o.error_code || o.status || '');
+    const retryable = isRetryableInviteError(code);
+    if (errorFilter === 'retryable' && !retryable) return false;
+    if (errorFilter === 'permanent' && retryable) return false;
+    if (searchQ.trim()) {
+      const needle = searchQ.trim().toLowerCase();
+      const hay = `${o.target_handle || ''} ${o.target_name || ''} ${o.destination_handle || ''} ${code} ${o.reason_ar || ''}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
 
   const toggle = (id: string) =>
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -149,10 +187,15 @@ export const FailedTargetsManagerPanel: React.FC<{ onRefreshState?: () => Promis
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ outcomeIds: selectedIds, useDifferentAccounts }),
     });
-    const d = await r.json();
-    setMsg(r.ok ? `تمت جدولة إعادة محاولة ${d.queuedCount} هدف بحسابات بديلة.` : d.error || 'تعذر إعادة المحاولة.');
+    const d = await r.json().catch(() => ({}));
+    setMsg(
+      r.ok
+        ? `تمت جدولة إعادة محاولة ${d.queuedCount} هدف بحسابات بديلة${d.skippedPermanentCount ? ` (تم استبعاد ${d.skippedPermanentCount} خطأ دائم تلقائياً)` : ''}.`
+        : d.error || 'تعذر إعادة المحاولة.'
+    );
     if (r.ok) {
       setSelectedIds([]);
+      await load();
       if (onRefreshState) await onRefreshState();
     }
   };
@@ -166,9 +209,12 @@ export const FailedTargetsManagerPanel: React.FC<{ onRefreshState?: () => Promis
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ handles, reason: 'failed_invite' }),
     });
-    const d = await r.json();
+    const d = await r.json().catch(() => ({}));
     setMsg(r.ok ? `تم نقل ${d.blacklistedCount} هدف إلى القائمة السوداء (adder_only — يحفظ DM).` : d.error || 'تعذر النقل.');
-    if (r.ok) setSelectedIds([]);
+    if (r.ok) {
+      setSelectedIds([]);
+      await load();
+    }
   };
 
   return (
@@ -214,6 +260,25 @@ export const FailedTargetsManagerPanel: React.FC<{ onRefreshState?: () => Promis
           </button>
         </div>
       </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          type="search"
+          placeholder="بحث في الهدف أو الوجهة أو رمز الخطأ..."
+          value={searchQ}
+          onChange={(e) => setSearchQ(e.target.value)}
+          className="flex-1 min-w-[180px] h-8 px-2.5 border border-slate-200 rounded-lg"
+        />
+        <select
+          aria-label="تصنيف الخطأ"
+          value={errorFilter}
+          onChange={(e) => setErrorFilter(e.target.value as 'all' | 'retryable' | 'permanent')}
+          className="h-8 px-2 border border-slate-200 rounded-lg bg-white"
+        >
+          <option value="all">كل الأخطاء ({failed.length})</option>
+          <option value="retryable">مؤقت قابل لإعادة المحاولة</option>
+          <option value="permanent">دائم (خصوصية / محظور / غير موجود)</option>
+        </select>
+      </div>
       {msg && <div className="text-sky-800 font-semibold">{msg}</div>}
       <div className="border border-slate-200 rounded-lg overflow-x-auto max-h-56 overflow-y-auto">
         <table className="w-full text-right text-[11px]">
@@ -223,25 +288,27 @@ export const FailedTargetsManagerPanel: React.FC<{ onRefreshState?: () => Promis
                 <input
                   type="checkbox"
                   aria-label="تحديد جميع الفاشلين"
-                  checked={failed.length > 0 && selectedIds.length === failed.length}
-                  onChange={(e) => setSelectedIds(e.target.checked ? failed.map((o) => String(o.id)) : [])}
+                  checked={filteredFailed.length > 0 && selectedIds.length === filteredFailed.length}
+                  onChange={(e) => setSelectedIds(e.target.checked ? filteredFailed.map((o) => String(o.id)) : [])}
                 />
               </th>
               <th className="py-2 px-2">الهدف</th>
               <th className="py-2 px-2">الوجهة</th>
               <th className="py-2 px-2">الحساب السابق</th>
-              <th className="py-2 px-2">رمز الخطأ</th>
+              <th className="py-2 px-2">رمز الخطأ / التصنيف</th>
               <th className="py-2 px-2">السبب</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {failed.length === 0 ? (
+            {filteredFailed.length === 0 ? (
               <tr>
-                <td colSpan={6} className="py-5 text-center text-slate-500">لا توجد أهداف فاشلة مسجلة حالياً.</td>
+                <td colSpan={6} className="py-5 text-center text-slate-500">لا توجد أهداف فاشلة مطابقة حالياً.</td>
               </tr>
             ) : (
-              failed.map((o) => {
+              filteredFailed.map((o) => {
                 const id = String(o.id);
+                const code = String(o.error_code || o.status || '');
+                const retryable = isRetryableInviteError(code);
                 return (
                   <tr key={id}>
                     <td className="py-1.5 px-2">
@@ -250,7 +317,12 @@ export const FailedTargetsManagerPanel: React.FC<{ onRefreshState?: () => Promis
                     <td className="py-1.5 px-2 font-mono-tabular font-semibold">{String(o.target_handle || o.target_name || '-')}</td>
                     <td className="py-1.5 px-2 font-mono-tabular">{String(o.destination_handle || '-')}</td>
                     <td className="py-1.5 px-2 font-mono-tabular">{String(o.account_phone || '-')}</td>
-                    <td className="py-1.5 px-2 text-rose-700 font-semibold">{String(o.error_code || o.status)}</td>
+                    <td className="py-1.5 px-2">
+                      <span className="text-rose-700 font-semibold">{code}</span>{' '}
+                      <span className={`text-[10px] ${retryable ? 'text-amber-700' : 'text-slate-500'}`}>
+                        ({retryable ? 'مؤقت' : 'دائم'})
+                      </span>
+                    </td>
                     <td className="py-1.5 px-2 text-slate-600">{String(o.reason_ar || '')}</td>
                   </tr>
                 );
@@ -264,15 +336,30 @@ export const FailedTargetsManagerPanel: React.FC<{ onRefreshState?: () => Promis
 };
 
 // ============================================================================
-// D12 (3.14): Adder Analytics with Interactive Drilldown & PDF Print Export
+// D12 (3.14): Adder Analytics with Interactive Drilldown & File Export
 // ============================================================================
+interface DbAnalyticsSummary {
+  totalOutcomes: number;
+  addedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  privacyFallbackCount: number;
+  pendingD1Count: number;
+  pendingD7Count: number;
+  byDay: Array<{ day: string; added: number; failed: number; total: number }>;
+}
+
 export const AdderAnalyticsPanel: React.FC = () => {
   const [summary, setSummary] = useState<AdderAnalyticsSummary | null>(null);
+  const [dbSummary, setDbSummary] = useState<DbAnalyticsSummary | null>(null);
+  const [days, setDays] = useState<'7' | '30' | '90' | 'all'>('30');
   const [drillRows, setDrillRows] = useState<Array<Record<string, unknown>>>([]);
   const [drillTitle, setDrillTitle] = useState('');
 
-  const loadAnalytics = async (params?: { account?: string; destination?: string; errorCode?: string }) => {
+  const loadAnalytics = async (params?: { account?: string; destination?: string; errorCode?: string; range?: '7' | '30' | '90' | 'all' }) => {
+    const activeRange = params?.range ?? days;
     const qs = new URLSearchParams();
+    qs.set('days', activeRange);
     if (params?.account) qs.set('account', params.account);
     if (params?.destination) qs.set('destination', params.destination);
     if (params?.errorCode) qs.set('errorCode', params.errorCode);
@@ -280,6 +367,7 @@ export const AdderAnalyticsPanel: React.FC = () => {
     if (r.ok) {
       const data = await r.json();
       setSummary(data.summary ?? null);
+      setDbSummary(data.dbSummary ?? null);
       setDrillRows(data.drillRows ?? []);
       setDrillTitle(
         params?.account
@@ -294,35 +382,99 @@ export const AdderAnalyticsPanel: React.FC = () => {
   };
 
   useEffect(() => {
-    void loadAnalytics();
-  }, []);
+    void loadAnalytics({ range: days });
+  }, [days]);
+
+  const downloadJsonReport = () => {
+    if (!summary) return;
+    const payload = JSON.stringify({ rangeDays: days, generatedAt: new Date().toISOString(), summary, dbSummary }, null, 2);
+    const blob = new Blob([payload], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `growth-analytics-${days}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   if (!summary) return null;
 
+  const maxDailyTotal = Math.max(1, ...(dbSummary?.byDay ?? []).map((d) => d.total));
+
   return (
-    <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 text-xs print:border-0">
+    <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <BarChart3 className="w-4 h-4 text-sky-600" />
           <h3 className="text-sm font-bold text-slate-900">تحليلات الإضافة والتفصيل (Drilldown)</h3>
         </div>
-        <button
-          type="button"
-          onClick={() => window.print()}
-          className="h-8 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 inline-flex items-center gap-1.5 font-semibold print:hidden"
-        >
-          <Printer className="w-3.5 h-3.5" />
-          <span>تصدير PDF (طباعة)</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="المدى الزمني"
+            value={days}
+            onChange={(e) => setDays(e.target.value as typeof days)}
+            className="h-8 px-2 rounded-lg border border-slate-300 bg-white"
+          >
+            <option value="7">آخر 7 أيام</option>
+            <option value="30">آخر 30 يوماً</option>
+            <option value="90">آخر 90 يوماً</option>
+            <option value="all">كل الفترات</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => downloadJsonReport()}
+            className="h-8 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 inline-flex items-center gap-1.5 font-semibold"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>تنزيل التقرير (JSON)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void downloadAuthenticatedFile('/api/growth-hub/outcomes/export?format=csv', 'growth-outcomes.csv')}
+            className="h-8 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 inline-flex items-center gap-1.5 font-semibold"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>تصدير CSV</span>
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-        <div className="p-3 rounded-lg bg-slate-50 border border-slate-200"><div className="text-slate-500">الإجمالي</div><div className="text-lg font-bold font-mono-tabular">{summary.total}</div></div>
-        <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200"><div className="text-emerald-700">ناجح</div><div className="text-lg font-bold font-mono-tabular text-emerald-800">{summary.added}</div></div>
-        <div className="p-3 rounded-lg bg-amber-50 border border-amber-200"><div className="text-amber-700">متخطى / مؤجّل</div><div className="text-lg font-bold font-mono-tabular text-amber-800">{summary.skipped + summary.deferred}</div></div>
-        <div className="p-3 rounded-lg bg-rose-50 border border-rose-200"><div className="text-rose-700">فاشل</div><div className="text-lg font-bold font-mono-tabular text-rose-800">{summary.failed}</div></div>
+        <div className="p-3 rounded-lg bg-slate-50 border border-slate-200"><div className="text-slate-500">الإجمالي</div><div className="text-lg font-bold font-mono-tabular">{dbSummary ? dbSummary.totalOutcomes : summary.total}</div></div>
+        <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200"><div className="text-emerald-700">ناجح</div><div className="text-lg font-bold font-mono-tabular text-emerald-800">{dbSummary ? dbSummary.addedCount : summary.added}</div></div>
+        <div className="p-3 rounded-lg bg-amber-50 border border-amber-200"><div className="text-amber-700">متخطى / مؤجّل</div><div className="text-lg font-bold font-mono-tabular text-amber-800">{dbSummary ? dbSummary.skippedCount + dbSummary.privacyFallbackCount : summary.skipped + summary.deferred}</div></div>
+        <div className="p-3 rounded-lg bg-rose-50 border border-rose-200"><div className="text-rose-700">فاشل</div><div className="text-lg font-bold font-mono-tabular text-rose-800">{dbSummary ? dbSummary.failedCount : summary.failed}</div></div>
         <div className="p-3 rounded-lg bg-sky-50 border border-sky-200"><div className="text-sky-700">معدل النجاح</div><div className="text-lg font-bold font-mono-tabular text-sky-900">{summary.successRatePct}%</div></div>
       </div>
+
+      {dbSummary && (
+        <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="font-bold text-slate-800">النشاط اليومي (تجميع مباشر من القاعدة)</span>
+            <span className="text-slate-600 font-mono-tabular">
+              قيد فحص D1: <strong>{dbSummary.pendingD1Count}</strong> · قيد فحص D7: <strong>{dbSummary.pendingD7Count}</strong>
+            </span>
+          </div>
+          {dbSummary.byDay.length === 0 ? (
+            <div className="text-[11px] text-slate-500">لا توجد عمليات ضمن الفترة الزمنية المحددة.</div>
+          ) : (
+            <div className="flex items-end gap-1.5 h-24 pt-2 overflow-x-auto">
+              {dbSummary.byDay.slice(-21).map((d) => {
+                const totalH = Math.max(6, Math.round((d.total / maxDailyTotal) * 72));
+                const addedH = Math.round((d.added / Math.max(1, d.total)) * totalH);
+                return (
+                  <div key={d.day} className="flex flex-col items-center gap-1 min-w-[26px]" title={`${d.day}: ناجح ${d.added} · فاشل ${d.failed} · إجمالي ${d.total}`}>
+                    <div className="w-4 rounded-t bg-rose-300 overflow-hidden flex flex-col justify-end" style={{ height: `${totalH}px` }}>
+                      <div className="w-full bg-emerald-500" style={{ height: `${addedH}px` }} />
+                    </div>
+                    <span className="text-[9px] font-mono-tabular text-slate-500">{d.day.slice(5)}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div className="border border-slate-200 rounded-lg p-3 space-y-1.5">

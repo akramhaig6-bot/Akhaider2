@@ -385,8 +385,8 @@ export function computeRampUpDailyCap(params: {
   let cap = Math.min(rawBase, hardMax);
 
   if (params.isPremium) {
-    // Premium accounts tolerate slightly higher ceiling (still bounded conservatively)
-    cap = Math.min(Math.round(cap * 1.25), Math.min(hardMax + 10, 45));
+    // Premium accounts ramp slightly faster inside the safe hard cap, never exceeding hardMax
+    cap = Math.min(Math.round(cap * 1.25), hardMax);
   }
 
   if (params.scaleByHealth && typeof params.healthScore === 'number') {
@@ -795,6 +795,7 @@ export function evaluateMinorGuardAndConsent(params: {
 export interface CampaignEtaInput {
   targetCount: number;
   eligibleAccountCount: number;
+  sequentialPerTick?: boolean;
   pacing: Pick<
     GrowthPacingConfig,
     'batchSize' | 'pauseBetweenBatchesMinSec' | 'pauseBetweenBatchesMaxSec' | 'waveModeEnabled' | 'waveSize' | 'waveRestMinutes'
@@ -822,7 +823,7 @@ export function estimateInviteCampaignEta(input: CampaignEtaInput): {
   }
 
   const totalBatches = Math.ceil(targets / batchSize);
-  const parallelCycles = Math.ceil(totalBatches / workers);
+  const parallelCycles = input.sequentialPerTick ? targets : Math.ceil(totalBatches / workers);
   const minPause = Math.max(5, input.pacing.pauseBetweenBatchesMinSec || 60);
   const maxPause = Math.max(minPause, input.pacing.pauseBetweenBatchesMaxSec || minPause);
 
@@ -909,8 +910,8 @@ export interface TargetOutcomeRow {
   status: GrowthTargetOutcomeStatus;
   createdAtIso: string;
   leftAtIso?: string | null;
-  retainedDay1?: boolean;
-  retainedDay7?: boolean;
+  retainedDay1?: boolean | null;
+  retainedDay7?: boolean | null;
 }
 
 export interface SourceRetentionSummary {
@@ -918,22 +919,47 @@ export interface SourceRetentionSummary {
   total: number;
   added: number;
   churned: number;
-  retentionD1Pct: number;
-  retentionD7Pct: number;
+  verifiedD1: number;
+  verifiedD7: number;
+  pendingD1: number;
+  pendingD7: number;
+  retentionD1Pct: number | null;
+  retentionD7Pct: number | null;
   churnRatePct: number;
   qualityScore: number;
   shouldPauseSource: boolean;
 }
 
-export function computeRetentionMetrics(rows: TargetOutcomeRow[]): {
+function getHourInTimezone(dt: Date, timezone = 'UTC'): number {
+  if (!timezone || timezone === 'UTC') return dt.getUTCHours();
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      hour: '2-digit',
+      hour12: false,
+    }).formatToParts(dt);
+    const hh = parts.find((p) => p.type === 'hour')?.value ?? '0';
+    return hh === '24' ? 0 : Number(hh) || 0;
+  } catch {
+    return dt.getUTCHours();
+  }
+}
+
+export function computeRetentionMetrics(
+  rows: TargetOutcomeRow[],
+  options?: { timezone?: string }
+): {
   sources: SourceRetentionSummary[];
-  overallD1Pct: number;
-  overallD7Pct: number;
+  overallD1Pct: number | null;
+  overallD7Pct: number | null;
+  overallPendingD1: number;
+  overallPendingD7: number;
   overallChurnPct: number;
   bestHours: Array<{ hour: number; added: number }>;
 } {
   const bySource = new Map<string, TargetOutcomeRow[]>();
   const hourBuckets = new Map<number, number>();
+  const tz = options?.timezone || 'UTC';
 
   for (const r of rows) {
     const key = r.sourceList?.trim() || 'غير مصنّف';
@@ -944,7 +970,7 @@ export function computeRetentionMetrics(rows: TargetOutcomeRow[]): {
     if ((r.status === 'added' || r.status === 'invited') && !r.leftAtIso && r.retainedDay7 !== false) {
       const dt = new Date(r.createdAtIso);
       if (!Number.isNaN(dt.getTime())) {
-        const h = dt.getUTCHours();
+        const h = getHourInTimezone(dt, tz);
         hourBuckets.set(h, (hourBuckets.get(h) ?? 0) + 1);
       }
     }
@@ -952,6 +978,10 @@ export function computeRetentionMetrics(rows: TargetOutcomeRow[]): {
 
   const sources: SourceRetentionSummary[] = [];
   let totalAdded = 0;
+  let totalVerifiedD1 = 0;
+  let totalVerifiedD7 = 0;
+  let totalPendingD1 = 0;
+  let totalPendingD7 = 0;
   let totalD1 = 0;
   let totalD7 = 0;
   let totalChurned = 0;
@@ -960,19 +990,29 @@ export function computeRetentionMetrics(rows: TargetOutcomeRow[]): {
     const addedRows = list.filter((x) => x.status === 'added');
     const added = addedRows.length;
     const churned = addedRows.filter((x) => Boolean(x.leftAtIso) || x.retainedDay7 === false).length;
-    const d1Count = addedRows.filter((x) => x.retainedDay1 !== false && !x.leftAtIso).length;
-    const d7Count = addedRows.filter((x) => x.retainedDay7 !== false && !x.leftAtIso).length;
 
-    const retentionD1Pct = added > 0 ? Math.round((d1Count / added) * 100) : 0;
-    const retentionD7Pct = added > 0 ? Math.round((d7Count / added) * 100) : 0;
+    const d1Known = addedRows.filter((x) => typeof x.retainedDay1 === 'boolean' || Boolean(x.leftAtIso));
+    const d7Known = addedRows.filter((x) => typeof x.retainedDay7 === 'boolean' || Boolean(x.leftAtIso));
+    const d1Count = d1Known.filter((x) => x.retainedDay1 === true && !x.leftAtIso).length;
+    const d7Count = d7Known.filter((x) => x.retainedDay7 === true && !x.leftAtIso).length;
+    const pendingD1 = Math.max(0, added - d1Known.length);
+    const pendingD7 = Math.max(0, added - d7Known.length);
+
+    const retentionD1Pct = d1Known.length > 0 ? Math.round((d1Count / d1Known.length) * 100) : null;
+    const retentionD7Pct = d7Known.length > 0 ? Math.round((d7Count / d7Known.length) * 100) : null;
     const churnRatePct = added > 0 ? Math.round((churned / added) * 100) : 0;
-    const qualityScore = Math.max(0, Math.min(100, Math.round(retentionD7Pct * 0.7 + (100 - churnRatePct) * 0.3)));
+    const effectiveRetForScore = retentionD7Pct ?? retentionD1Pct ?? (added > 0 ? 100 - churnRatePct : 0);
+    const qualityScore = Math.max(0, Math.min(100, Math.round(effectiveRetForScore * 0.7 + (100 - churnRatePct) * 0.3)));
 
     sources.push({
       sourceList,
       total: list.length,
       added,
       churned,
+      verifiedD1: d1Known.length,
+      verifiedD7: d7Known.length,
+      pendingD1,
+      pendingD7,
       retentionD1Pct,
       retentionD7Pct,
       churnRatePct,
@@ -981,6 +1021,10 @@ export function computeRetentionMetrics(rows: TargetOutcomeRow[]): {
     });
 
     totalAdded += added;
+    totalVerifiedD1 += d1Known.length;
+    totalVerifiedD7 += d7Known.length;
+    totalPendingD1 += pendingD1;
+    totalPendingD7 += pendingD7;
     totalD1 += d1Count;
     totalD7 += d7Count;
     totalChurned += churned;
@@ -994,8 +1038,10 @@ export function computeRetentionMetrics(rows: TargetOutcomeRow[]): {
 
   return {
     sources,
-    overallD1Pct: totalAdded > 0 ? Math.round((totalD1 / totalAdded) * 100) : 0,
-    overallD7Pct: totalAdded > 0 ? Math.round((totalD7 / totalAdded) * 100) : 0,
+    overallD1Pct: totalVerifiedD1 > 0 ? Math.round((totalD1 / totalVerifiedD1) * 100) : null,
+    overallD7Pct: totalVerifiedD7 > 0 ? Math.round((totalD7 / totalVerifiedD7) * 100) : null,
+    overallPendingD1: totalPendingD1,
+    overallPendingD7: totalPendingD7,
     overallChurnPct: totalAdded > 0 ? Math.round((totalChurned / totalAdded) * 100) : 0,
     bestHours,
   };
@@ -1614,7 +1660,7 @@ export const DEFAULT_ROTATION_EXCLUSION_RULES: RotationExclusionRules = {
   mutualContactsOnly: true,
 };
 
-/** E7 (4.9): Evaluate the 7 rotation exclusion rules */
+/** E7 (4.9): Evaluate the 7 rotation exclusion rules + timed duty rest */
 export function evaluateRotationExclusions(
   account: {
     state: string;
@@ -1627,14 +1673,23 @@ export function evaluateRotationExclusions(
     pausedInGrowth?: boolean;
     isRetired?: boolean;
     excludedReason?: string;
+    dutyRestUntil?: string | null;
   },
   rules: RotationExclusionRules,
-  thresholds?: { minHealthScore?: number; minAgeDays?: number }
+  thresholds?: { minHealthScore?: number; minAgeDays?: number; nowMs?: number }
 ): { excluded: boolean; reasonsAr: string[] } {
   const reasonsAr: string[] = [];
+  const nowMs = thresholds?.nowMs ?? Date.now();
   if (account.excludedReason) reasonsAr.push(`استبعاد يدوي: ${account.excludedReason}`);
   if (account.isRetired) reasonsAr.push('محال للتقاعد');
   if (account.pausedInGrowth) reasonsAr.push('موقوف مؤقتاً في التدوير');
+  if (account.dutyRestUntil) {
+    const restTs = Date.parse(account.dutyRestUntil);
+    if (Number.isFinite(restTs) && restTs > nowMs) {
+      const remMin = Math.max(1, Math.ceil((restTs - nowMs) / 60000));
+      reasonsAr.push(`في فترة راحة دورية (${remMin} د متبقية)`);
+    }
+  }
   if (rules.floodWait && account.state === 'FloodWait') reasonsAr.push('في حالة FloodWait');
   if (rules.peerFlood && account.state === 'PeerFlood') reasonsAr.push('مقيّد PeerFlood');
   if (rules.lowHealth && account.healthScore < (thresholds?.minHealthScore ?? 65)) {
@@ -1819,5 +1874,110 @@ export function shouldAllowRotationNotification(params: {
   const minGapMs = Math.max(60, Math.floor(params.settings.minIntervalSec || 60)) * 1000;
   return now - Math.max(0, params.lastSentAtMs || 0) >= minGapMs;
 }
+
+/**
+ * Convert a human speed multiplier (0.5x = slower/double delay, 2.0x = faster/half delay)
+ * into a safely clamped delay in milliseconds.
+ */
+export function computeSpeedAdjustedDelayMs(
+  baseDelayMs: number,
+  speedMultiplier = 1,
+  minDelayMs = 8000
+): number {
+  const safeBase = Math.max(0, Number.isFinite(baseDelayMs) ? baseDelayMs : 0);
+  const mult = Number.isFinite(speedMultiplier) ? Math.max(0.25, Math.min(4, speedMultiplier)) : 1;
+  return Math.max(minDelayMs, Math.round(safeBase / mult));
+}
+
+const PERMANENT_INVITE_ERROR_CODES = new Set<string>([
+  'UserPrivacyRestrictedError',
+  'UserNotMutualContactError',
+  'UserChannelsTooMuchError',
+  'UserBannedInChannelError',
+  'PhoneNotOccupiedError',
+  'UserAlreadyParticipantError',
+  'InvalidTargetError',
+  'MinorGuardBlocked',
+  'SuppressedDoNotAdd',
+]);
+
+export function isRetryableInviteError(errorCode?: string | null): boolean {
+  const code = String(errorCode || '').trim();
+  if (!code) return true;
+  return !PERMANENT_INVITE_ERROR_CODES.has(code);
+}
+
+export interface DestinationRotationCandidate {
+  id: string;
+  handle: string;
+  title?: string;
+  can_add_members?: number | boolean;
+  member_count?: number;
+  capacity?: number;
+  auto_rotate_threshold_pct?: number;
+  rotate_target_id?: string | null;
+  daily_add_limit?: number;
+}
+
+export function selectSafeRotationDestination<T extends DestinationRotationCandidate>(
+  currentDest: T | undefined | null,
+  allDests: T[],
+  visitedIds: Set<string> = new Set(),
+  dailyAddsByDest?: Record<string, number>
+): { next: T | null; cycleDetected: boolean; reasonAr: string } {
+  if (!currentDest) {
+    return { next: null, cycleDetected: false, reasonAr: 'لا توجد وجهة حالية للتدوير.' };
+  }
+  const visited = new Set(visitedIds);
+  visited.add(currentDest.id);
+  const byId = new Map(allDests.map((d) => [d.id, d]));
+
+  let cursor: T | undefined = currentDest;
+  let hops = 0;
+  while (cursor?.rotate_target_id && hops < allDests.length + 1) {
+    hops += 1;
+    const targetId = cursor.rotate_target_id;
+    if (visited.has(targetId)) {
+      return {
+        next: null,
+        cycleDetected: true,
+        reasonAr: 'تم اكتشاف حلقة تدوير دائرية بين الوجهات — يرجى مراجعة إعدادات الوجهة البديلة.',
+      };
+    }
+    visited.add(targetId);
+    const candidate = byId.get(targetId);
+    if (!candidate) {
+      return {
+        next: null,
+        cycleDetected: false,
+        reasonAr: 'الوجهة البديلة المحددة غير موجودة.',
+      };
+    }
+    const canAdd = candidate.can_add_members === undefined ? true : Boolean(candidate.can_add_members);
+    const cap = Math.max(1, Number(candidate.capacity ?? 200000));
+    const count = Math.max(0, Number(candidate.member_count ?? 0));
+    const pct = Math.max(50, Math.min(100, Number(candidate.auto_rotate_threshold_pct ?? 95)));
+    const hasSpace = count < Math.floor((cap * pct) / 100);
+    const dailyLim = Number(candidate.daily_add_limit ?? 0);
+    const usedToday = dailyAddsByDest ? Number(dailyAddsByDest[candidate.id] ?? dailyAddsByDest[candidate.handle] ?? 0) : 0;
+    const underDailyLimit = dailyLim <= 0 || usedToday < dailyLim;
+
+    if (canAdd && hasSpace && underDailyLimit) {
+      return {
+        next: candidate,
+        cycleDetected: false,
+        reasonAr: `تم التدوير إلى الوجهة المؤهلة (${candidate.title || candidate.handle}).`,
+      };
+    }
+    cursor = candidate;
+  }
+
+  return {
+    next: null,
+    cycleDetected: false,
+    reasonAr: 'لا توجد وجهة بديلة متاحة وذات سعة وصلاحية إضافة.',
+  };
+}
+
 
 

@@ -26,10 +26,12 @@ interface DashboardData {
     pendingRequests: number;
   };
   retention: {
-    overallD1Pct: number;
-    overallD7Pct: number;
+    overallD1Pct: number | null;
+    overallD7Pct: number | null;
+    overallPendingD1?: number;
+    overallPendingD7?: number;
     overallChurnPct: number;
-    sources: Array<{ sourceList: string; added: number; retentionD1Pct: number; retentionD7Pct: number; churnRatePct: number; shouldPauseSource: boolean }>;
+    sources: Array<{ sourceList: string; added: number; retentionD1Pct: number | null; retentionD7Pct: number | null; churnRatePct: number; shouldPauseSource: boolean }>;
   };
   accountCapacity: { total: number; available: number; coolingDown: number; quarantined: number };
   alerts: Array<{ id: string; severity: 'warning' | 'danger' | 'info'; titleAr: string; detailAr: string }>;
@@ -127,6 +129,27 @@ export const GrowthDashboardPanel: React.FC<{ onNavigateSub: (sub: string) => vo
         </button>
       </div>
 
+      {/* Quick setup hint when destinations or eligible accounts are empty */}
+      {(data.destinations.length === 0 || data.accountCapacity.total === 0) && (
+        <div className="p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-950 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <strong>خطوة البدء السريع:</strong>{' '}
+            {data.accountCapacity.total === 0
+              ? 'لا توجد حسابات متصلة بعد — أضف حساباً من الخزنة ثم خصّص وجهتك الأولى.'
+              : 'أضف قناتك أو مجموعتك كوجهة نمو لتفعيل حدود السعة والتدوير التلقائي وقياس الاحتفاظ.'}
+          </div>
+          {data.destinations.length === 0 && (
+            <button
+              type="button"
+              onClick={() => onNavigateSub('destinations')}
+              className="h-8 px-3 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-semibold shrink-0"
+            >
+              إضافة وجهة الآن
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Funnel Counters */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         {[
@@ -154,11 +177,25 @@ export const GrowthDashboardPanel: React.FC<{ onNavigateSub: (sub: string) => vo
           <div className="grid grid-cols-3 gap-2.5 text-center">
             <div className="p-3 rounded-lg bg-emerald-50/70 border border-emerald-100">
               <div className="text-[11px] text-emerald-800">احتفاظ يوم 1</div>
-              <div className="text-xl font-bold font-mono-tabular text-emerald-900 mt-0.5">{data.retention.overallD1Pct}%</div>
+              <div className="text-xl font-bold font-mono-tabular text-emerald-900 mt-0.5">
+                {data.retention.overallD1Pct === null ? '—' : `${data.retention.overallD1Pct}%`}
+              </div>
+              {data.retention.overallD1Pct === null && (
+                <div className="text-[10px] text-emerald-700 mt-0.5">
+                  قيد التحقق{data.retention.overallPendingD1 ? ` (${data.retention.overallPendingD1})` : ''}
+                </div>
+              )}
             </div>
             <div className="p-3 rounded-lg bg-sky-50/70 border border-sky-100">
               <div className="text-[11px] text-sky-800">احتفاظ 7 أيام</div>
-              <div className="text-xl font-bold font-mono-tabular text-sky-900 mt-0.5">{data.retention.overallD7Pct}%</div>
+              <div className="text-xl font-bold font-mono-tabular text-sky-900 mt-0.5">
+                {data.retention.overallD7Pct === null ? '—' : `${data.retention.overallD7Pct}%`}
+              </div>
+              {data.retention.overallD7Pct === null && (
+                <div className="text-[10px] text-sky-700 mt-0.5">
+                  قيد التحقق{data.retention.overallPendingD7 ? ` (${data.retention.overallPendingD7})` : ''}
+                </div>
+              )}
             </div>
             <div className="p-3 rounded-lg bg-rose-50/70 border border-rose-100">
               <div className="text-[11px] text-rose-800">معدل المغادرة</div>
@@ -173,7 +210,7 @@ export const GrowthDashboardPanel: React.FC<{ onNavigateSub: (sub: string) => vo
                 <div key={s.sourceList} className="py-1.5 flex items-center justify-between gap-2">
                   <span className="font-medium text-slate-800 truncate">{s.sourceList}</span>
                   <span className="font-mono-tabular text-slate-600 shrink-0">
-                    D1: {s.retentionD1Pct}% · D7: {s.retentionD7Pct}% · تسرب: {s.churnRatePct}%
+                    D1: {s.retentionD1Pct === null ? 'قيد التحقق' : `${s.retentionD1Pct}%`} · D7: {s.retentionD7Pct === null ? 'قيد التحقق' : `${s.retentionD7Pct}%`} · تسرب: {s.churnRatePct}%
                   </span>
                 </div>
               ))}

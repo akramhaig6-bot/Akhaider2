@@ -5,6 +5,7 @@ import {
   clearLeadsByIds,
   getProxyById,
   getSetting,
+  getThreadById,
   growthRepo,
   listAccounts,
   listBlacklist,
@@ -49,6 +50,7 @@ import {
   matchAutoResponderRule,
   resolveWorkspaceEntitlements,
   runDataCleaningPipeline,
+  validateSafeRegex,
   type ReportPresetId,
 } from '../../src/engine/operationsLogic';
 import { postJsonPinned, validateAndResolvePublicHost, validatePublicHost } from '../netTools';
@@ -758,6 +760,10 @@ export function createOperationsRouter() {
     opsRepo.deleteMessageTemplate(req.params.id);
     return res.json({ ok: true, templates: opsRepo.listMessageTemplates() });
   });
+  router.post('/messaging/templates/:id/use', (req, res) => {
+    opsRepo.incrementMessageTemplateUsage(req.params.id);
+    return res.json({ ok: true, templates: opsRepo.listMessageTemplates() });
+  });
   router.post('/messaging/audit-first-message', (req, res) => {
     const { text = '' } = req.body as { text?: string };
     return res.json({ audit: auditFirstMessagePolicy(text), optOutHit: detectOptOutKeyword(text) });
@@ -765,15 +771,48 @@ export function createOperationsRouter() {
 
   router.get('/messaging/auto-responder-rules', (_req, res) => res.json({ rules: opsRepo.listAutoResponderRules() }));
   router.post('/messaging/auto-responder-rules', (req, res) => {
-    const { name, matchMode = 'contains', pattern = '', action = 'auto_reply' } = req.body as {
+    const {
+      name,
+      matchMode = 'contains',
+      pattern = '',
+      action = 'auto_reply',
+      maxRepliesPerThread,
+      cooldownMinutes,
+    } = req.body as {
       name?: string;
       matchMode?: 'contains' | 'exact' | 'regex' | 'any';
       pattern?: string;
       action?: 'auto_reply' | 'draft' | 'handoff_human' | 'opt_out';
+      maxRepliesPerThread?: number;
+      cooldownMinutes?: number;
     };
     if (!name?.trim()) return res.status(400).json({ error: 'اسم القاعدة مطلوب.' });
-    const id = opsRepo.upsertAutoResponderRule({ ...req.body, matchMode, action, pattern });
+    if (matchMode === 'regex') {
+      const check = validateSafeRegex(String(pattern ?? ''));
+      if (!check.valid) {
+        return res.status(400).json({ error: check.reason || 'تعبير Regex غير آمن أو غير صالح.' });
+      }
+    }
+    const id = opsRepo.upsertAutoResponderRule({
+      ...req.body,
+      matchMode,
+      action,
+      pattern,
+      maxRepliesPerThread:
+        maxRepliesPerThread !== undefined
+          ? Math.max(1, Math.min(20, Number(maxRepliesPerThread) || 2))
+          : undefined,
+      cooldownMinutes:
+        cooldownMinutes !== undefined
+          ? Math.max(0, Math.min(1440, Number(cooldownMinutes) || 0))
+          : undefined,
+    });
     return res.json({ id, rules: opsRepo.listAutoResponderRules() });
+  });
+  router.patch('/messaging/auto-responder-rules/:id/toggle', (req, res) => {
+    const { enabled } = (req.body ?? {}) as { enabled?: boolean };
+    opsRepo.toggleAutoResponderRule(req.params.id, Boolean(enabled));
+    return res.json({ ok: true, rules: opsRepo.listAutoResponderRules() });
   });
   router.delete('/messaging/auto-responder-rules/:id', (req, res) => {
     opsRepo.deleteAutoResponderRule(req.params.id);
@@ -1133,9 +1172,29 @@ export function createOperationsRouter() {
     return res.json({ ok: true, workflows: opsRepo.listWorkflowChains() });
   });
 
-  // ---------------- Unified Inbox: CRM Thread Meta ----------------
+  // ---------------- Unified Inbox: CRM Thread Meta & Operators ----------------
+  router.get('/inbox/operators', (req, res) => {
+    const pReq = req as PlatformRequest;
+    const wsId = pReq.operatorContext?.activeWorkspaceId || 'ws-default';
+    const members = platformRepo.listWorkspaceMembers(wsId);
+    return res.json({
+      operators: members.map((m) => ({
+        userId: m.userId,
+        displayName: m.displayName || m.email,
+        email: m.email,
+        roleSlug: m.roleSlug,
+      })),
+    });
+  });
   router.get('/inbox/crm-meta', (_req, res) => res.json({ meta: opsRepo.listCrmThreadMeta() }));
   router.patch('/inbox/crm-meta/:threadId', (req, res) => {
+    const thread = getThreadById(req.params.threadId);
+    if (!thread) {
+      return res.status(404).json({ error: 'المحادثة غير موجودة في مساحة العمل الحالية.' });
+    }
+    if (thread.accountId && !thread.accountId.startsWith('bot-')) {
+      if (!enforceAccountScope(req, res, thread.accountId)) return;
+    }
     opsRepo.upsertCrmThreadMeta(req.params.threadId, req.body ?? {});
     return res.json({ ok: true, meta: opsRepo.listCrmThreadMeta() });
   });

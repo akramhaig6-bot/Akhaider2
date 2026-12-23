@@ -1,7 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Briefcase, Clock, CheckCircle2, DollarSign, MessageSquarePlus, Send, UserCheck, Tag, Filter } from 'lucide-react';
+import {
+  AlertTriangle,
+  Briefcase,
+  CheckCircle2,
+  Clock,
+  DollarSign,
+  ExternalLink,
+  Filter,
+  MessageSquarePlus,
+  Send,
+  Tag,
+  UserCheck,
+} from 'lucide-react';
 import { apiFetch } from '../../../lib/apiClient';
-import { CRM_PIPELINE_STAGES, type CrmStageId } from '../../../engine/operationsLogic';
+import {
+  auditFirstMessagePolicy,
+  computeSlaStatus,
+  CRM_PIPELINE_STAGES,
+  type CrmStageId,
+} from '../../../engine/operationsLogic';
 import type { InboxThread, TelegramAccount } from '../../../types/omni';
 
 interface CrmMetaRow {
@@ -16,21 +33,44 @@ interface CrmMetaRow {
   sla_minutes: number;
 }
 
+interface OperatorOption {
+  userId: string;
+  displayName: string;
+  email: string;
+  roleSlug: string;
+}
+
 interface InboxCrmPipelinePanelProps {
   threads: InboxThread[];
   accounts?: TelegramAccount[];
   onRefreshState: () => Promise<void>;
+  onSelectThread?: (threadId: string) => void;
 }
 
-export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ threads, accounts = [], onRefreshState }) => {
+const INBOX_STATE_LABELS: Record<string, string> = {
+  open: 'مفتوح',
+  snoozed: 'مؤجل',
+  done: 'منجز',
+  archived: 'مؤرشف',
+};
+
+export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({
+  threads,
+  accounts = [],
+  onRefreshState,
+  onSelectThread,
+}) => {
   const [metaRows, setMetaRows] = useState<CrmMetaRow[]>([]);
+  const [operators, setOperators] = useState<OperatorOption[]>([]);
   const [smartView, setSmartView] = useState<'all' | 'needs_reply' | 'waiting_reply' | 'unread' | 'snoozed' | 'done'>('all');
   const [editingThreadId, setEditingThreadId] = useState('');
   const [dealValueDraft, setDealValueDraft] = useState(0);
   const [assigneeDraft, setAssigneeDraft] = useState('');
   const [tagsDraft, setTagsDraft] = useState('');
   const [snoozeDraft, setSnoozeDraft] = useState('');
+  const [slaMinutesDraft, setSlaMinutesDraft] = useState(60);
   const [notice, setNotice] = useState('');
+  const [apiError, setApiError] = useState('');
   const [viewMode, setViewMode] = useState<'kanban' | 'list'>('kanban');
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [newChatAccountId, setNewChatAccountId] = useState('');
@@ -42,10 +82,22 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
   const connectedAccounts = useMemo(() => accounts.filter((a) => Boolean(a.hasConnectedSession)), [accounts]);
 
   const load = useCallback(async () => {
-    const res = await apiFetch('/api/ops/inbox/crm-meta');
-    if (res.ok) {
-      const d = await res.json();
-      setMetaRows(d.meta ?? []);
+    setApiError('');
+    try {
+      const [metaRes, opsRes] = await Promise.all([
+        apiFetch('/api/ops/inbox/crm-meta'),
+        apiFetch('/api/ops/inbox/operators'),
+      ]);
+      if (!metaRes.ok) {
+        const d = await metaRes.json().catch(() => ({}));
+        throw new Error(d.error || 'تعذر تحميل بيانات CRM.');
+      }
+      setMetaRows((await metaRes.json()).meta ?? []);
+      if (opsRes.ok) {
+        setOperators((await opsRes.json()).operators ?? []);
+      }
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'تعذر الاتصال بخادم CRM.');
     }
   }, []);
 
@@ -60,16 +112,37 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
   }, [metaRows]);
 
   const enrichedThreads = useMemo(() => {
+    const nowMs = Date.now();
     return threads.map((t) => {
       const meta = metaByThread.get(t.id);
-      const lastSender = t.messages[t.messages.length - 1]?.sender;
+      const lastMsg = t.messages[t.messages.length - 1];
+      const lastSender = lastMsg?.sender;
+      const inboxState = meta?.inbox_state ?? 'open';
+      const snoozeUntil = meta?.snooze_until ?? '';
+      const isActivelySnoozed =
+        inboxState === 'snoozed' && (!snoozeUntil || Date.parse(snoozeUntil) > nowMs);
+      const slaMinutes = Number(meta?.sla_minutes ?? 60) || 60;
+      const dealStage = (meta?.deal_stage ??
+        (t.status === 'converted' ? 'won' : t.status === 'replied' ? 'replied' : 'new')) as CrmStageId;
+      const sla = computeSlaStatus({
+        updatedAtIso: lastMsg?.timestamp ?? null,
+        slaMinutes,
+        inboxState,
+        dealStage,
+        hasUnread: t.unreadCount > 0 || lastSender === 'lead',
+        nowMs,
+      });
       return {
         thread: t,
-        stage: (meta?.deal_stage ?? (t.status === 'converted' ? 'won' : t.status === 'replied' ? 'replied' : 'new')) as CrmStageId,
+        stage: (meta?.deal_stage ??
+          (t.status === 'converted' ? 'won' : t.status === 'replied' ? 'replied' : 'new')) as CrmStageId,
         dealValue: Number(meta?.deal_value ?? 0),
         assigneeName: meta?.assignee_name ?? '',
-        inboxState: meta?.inbox_state ?? 'open',
-        snoozeUntil: meta?.snooze_until ?? '',
+        inboxState,
+        snoozeUntil,
+        isActivelySnoozed,
+        slaMinutes,
+        sla,
         tags: Array.isArray(meta?.tags) ? meta.tags : [],
         needsReply: lastSender === 'lead',
         waitingReply: lastSender === 'account',
@@ -82,7 +155,13 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
       all: enrichedThreads.length,
       needs_reply: enrichedThreads.filter((e) => e.needsReply && e.inboxState === 'open').length,
       waiting_reply: enrichedThreads.filter((e) => e.waitingReply && e.inboxState === 'open').length,
-      unread: enrichedThreads.filter((e) => e.thread.unreadCount > 0).length,
+      unread: enrichedThreads.filter(
+        (e) =>
+          e.thread.unreadCount > 0 &&
+          e.inboxState !== 'done' &&
+          e.inboxState !== 'archived' &&
+          !e.isActivelySnoozed
+      ).length,
       snoozed: enrichedThreads.filter((e) => e.inboxState === 'snoozed').length,
       done: enrichedThreads.filter((e) => e.inboxState === 'done').length,
     }),
@@ -93,7 +172,14 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
     return enrichedThreads.filter((e) => {
       if (smartView === 'needs_reply') return e.needsReply && e.inboxState === 'open';
       if (smartView === 'waiting_reply') return e.waitingReply && e.inboxState === 'open';
-      if (smartView === 'unread') return e.thread.unreadCount > 0;
+      if (smartView === 'unread') {
+        return (
+          e.thread.unreadCount > 0 &&
+          e.inboxState !== 'done' &&
+          e.inboxState !== 'archived' &&
+          !e.isActivelySnoozed
+        );
+      }
       if (smartView === 'snoozed') return e.inboxState === 'snoozed';
       if (smartView === 'done') return e.inboxState === 'done';
       return true;
@@ -101,19 +187,56 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
   }, [enrichedThreads, smartView]);
 
   const updateMeta = async (threadId: string, patch: Record<string, unknown>, toastMsg?: string) => {
-    const res = await apiFetch(`/api/ops/inbox/crm-meta/${threadId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (res.ok) {
-      const d = await res.json();
+    setApiError('');
+    setNotice('');
+    try {
+      const res = await apiFetch(`/api/ops/inbox/crm-meta/${threadId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(d.error || 'تعذر تحديث بيانات CRM.');
+      }
       setMetaRows(d.meta ?? []);
       if (toastMsg) setNotice(toastMsg);
       await onRefreshState();
+      return true;
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'فشل الاتصال أثناء حفظ CRM.');
+      return false;
     }
   };
 
+  const openEditor = (item: (typeof enrichedThreads)[number]) => {
+    setEditingThreadId(item.thread.id);
+    setDealValueDraft(item.dealValue);
+    setAssigneeDraft(item.assigneeName);
+    setTagsDraft(item.tags.join(', '));
+    setSnoozeDraft(item.snoozeUntil);
+    setSlaMinutesDraft(item.slaMinutes);
+  };
+
+  const renderSlaBadge = (sla: ReturnType<typeof computeSlaStatus>) => {
+    if (sla.status === 'closed' || sla.status === 'ok') return null;
+    if (sla.status === 'breached') {
+      return (
+        <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
+          <AlertTriangle className="w-2.5 h-2.5" />
+          تجاوز SLA
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+        <Clock className="w-2.5 h-2.5" />
+        متبقي {sla.remainingMinutes}د
+      </span>
+    );
+  };
+
+  const newChatPolicy = newChatText.trim() ? auditFirstMessagePolicy(newChatText) : null;
   const totalPipelineValue = enrichedThreads.reduce((s, e) => s + e.dealValue, 0);
   const wonValue = enrichedThreads.filter((e) => e.stage === 'won').reduce((s, e) => s + e.dealValue, 0);
 
@@ -212,7 +335,9 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
                 <option value="">لا يوجد حساب MTProto متصل</option>
               ) : (
                 connectedAccounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>{acc.displayName} ({acc.phone})</option>
+                  <option key={acc.id} value={acc.id}>
+                    {acc.displayName} ({acc.phone})
+                  </option>
                 ))
               )}
             </select>
@@ -229,6 +354,16 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
               className="h-9 px-2.5 rounded-lg border border-slate-300 bg-white"
             />
           </div>
+          {newChatPolicy && !newChatPolicy.passed && (
+            <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 space-y-0.5">
+              <div className="font-semibold">
+                تحذير سياسة الرسالة الأولى ({newChatPolicy.score}/100):
+              </div>
+              {newChatPolicy.warnings.map((w) => (
+                <div key={w}>• {w}</div>
+              ))}
+            </div>
+          )}
           <div className="flex gap-2">
             <button
               type="submit"
@@ -249,7 +384,16 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
         </form>
       )}
 
-      {notice && <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">{notice}</div>}
+      {apiError && (
+        <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-800">
+          {apiError}
+        </div>
+      )}
+      {notice && (
+        <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+          {notice}
+        </div>
+      )}
 
       {/* Smart Inbox Views */}
       <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -295,7 +439,9 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
                     </span>
                   </div>
                   {stageSum > 0 && (
-                    <div className="text-[10px] font-mono-tabular text-emerald-700 font-semibold">${stageSum.toLocaleString('en-US')}</div>
+                    <div className="text-[10px] font-mono-tabular text-emerald-700 font-semibold">
+                      ${stageSum.toLocaleString('en-US')}
+                    </div>
                   )}
                   <div className="space-y-1.5">
                     {items.length === 0 ? (
@@ -303,7 +449,17 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
                     ) : (
                       items.map((item) => (
                         <div key={item.thread.id} className="bg-white border border-slate-200 rounded-lg p-2 space-y-1.5 text-[11px]">
-                          <div className="font-semibold text-slate-900 truncate">{item.thread.leadName}</div>
+                          <button
+                            type="button"
+                            onClick={() => onSelectThread?.(item.thread.id)}
+                            className="w-full text-right font-semibold text-slate-900 hover:text-sky-700 truncate flex items-center justify-between gap-1"
+                          >
+                            <span className="truncate">{item.thread.leadName}</span>
+                            {onSelectThread && <ExternalLink className="w-2.5 h-2.5 text-slate-400 shrink-0" />}
+                          </button>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {renderSlaBadge(item.sla)}
+                          </div>
                           {item.dealValue > 0 && (
                             <div className="text-[10px] font-mono-tabular text-emerald-700 flex items-center gap-0.5">
                               <DollarSign className="w-3 h-3" />
@@ -319,23 +475,25 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
                           <select
                             aria-label={`نقل مرحلة ${item.thread.leadName}`}
                             value={item.stage}
-                            onChange={(e) => void updateMeta(item.thread.id, { dealStage: e.target.value }, `نُقلت «${item.thread.leadName}» إلى مرحلة جديدة.`)}
+                            onChange={(e) =>
+                              void updateMeta(
+                                item.thread.id,
+                                { dealStage: e.target.value },
+                                `نُقلت «${item.thread.leadName}» إلى مرحلة جديدة.`
+                              )
+                            }
                             className="w-full h-7 px-1 border border-slate-200 rounded text-[10px] bg-slate-50"
                           >
                             {CRM_PIPELINE_STAGES.map((st) => (
-                              <option key={st.id} value={st.id}>{st.labelAr}</option>
+                              <option key={st.id} value={st.id}>
+                                {st.labelAr}
+                              </option>
                             ))}
                           </select>
                           <div className="flex items-center justify-between gap-1 pt-0.5">
                             <button
                               type="button"
-                              onClick={() => {
-                                setEditingThreadId(item.thread.id);
-                                setDealValueDraft(item.dealValue);
-                                setAssigneeDraft(item.assigneeName);
-                                setTagsDraft(item.tags.join(', '));
-                                setSnoozeDraft(item.snoozeUntil);
-                              }}
+                              onClick={() => openEditor(item)}
                               className="text-[10px] text-sky-700 hover:underline font-semibold"
                             >
                               تعديل CRM
@@ -350,7 +508,11 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
                                 )
                               }
                               aria-label="إنجاز أو إعادة فتح"
-                              className="text-slate-400 hover:text-emerald-600"
+                              className={
+                                item.inboxState === 'done'
+                                  ? 'text-emerald-600'
+                                  : 'text-slate-400 hover:text-emerald-600'
+                              }
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" />
                             </button>
@@ -373,19 +535,30 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
                 <th className="py-2 px-3">المرحلة</th>
                 <th className="py-2 px-3">قيمة الصفقة</th>
                 <th className="py-2 px-3">المعيَّن إليه</th>
-                <th className="py-2 px-3">حالة الوارد</th>
+                <th className="py-2 px-3">حالة الوارد / SLA</th>
                 <th className="py-2 px-3">الوسوم</th>
+                <th className="py-2 px-3">إجراءات</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {visibleThreads.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-5 text-center text-slate-500">لا توجد محادثات ضمن هذا العرض.</td>
+                  <td colSpan={7} className="py-5 text-center text-slate-500">
+                    لا توجد محادثات ضمن هذا العرض.
+                  </td>
                 </tr>
               ) : (
                 visibleThreads.map((item) => (
                   <tr key={item.thread.id} className="hover:bg-slate-50">
-                    <td className="py-2 px-3 font-semibold text-slate-900">{item.thread.leadName}</td>
+                    <td className="py-2 px-3 font-semibold text-slate-900">
+                      <button
+                        type="button"
+                        onClick={() => onSelectThread?.(item.thread.id)}
+                        className="hover:text-sky-700 hover:underline text-right"
+                      >
+                        {item.thread.leadName}
+                      </button>
+                    </td>
                     <td className="py-2 px-3">
                       <select
                         value={item.stage}
@@ -393,14 +566,58 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
                         className="h-8 px-2 border border-slate-200 rounded bg-white text-xs"
                       >
                         {CRM_PIPELINE_STAGES.map((st) => (
-                          <option key={st.id} value={st.id}>{st.labelAr}</option>
+                          <option key={st.id} value={st.id}>
+                            {st.labelAr}
+                          </option>
                         ))}
                       </select>
                     </td>
                     <td className="py-2 px-3 font-mono-tabular">${item.dealValue}</td>
                     <td className="py-2 px-3">{item.assigneeName || 'غير معيّن'}</td>
-                    <td className="py-2 px-3">{item.inboxState}</td>
+                    <td className="py-2 px-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span>{INBOX_STATE_LABELS[item.inboxState] ?? item.inboxState}</span>
+                        {renderSlaBadge(item.sla)}
+                      </div>
+                    </td>
                     <td className="py-2 px-3">{item.tags.join(', ') || '—'}</td>
+                    <td className="py-2 px-3">
+                      <div className="flex items-center gap-2 whitespace-nowrap">
+                        {onSelectThread && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectThread(item.thread.id)}
+                            className="text-sky-700 hover:underline font-semibold"
+                          >
+                            فتح
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openEditor(item)}
+                          className="text-slate-700 hover:underline font-semibold"
+                        >
+                          تعديل
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void updateMeta(
+                              item.thread.id,
+                              { inboxState: item.inboxState === 'done' ? 'open' : 'done' },
+                              item.inboxState === 'done' ? 'أُعيد فتح المحادثة.' : 'تم التمييز كمنجز.'
+                            )
+                          }
+                          className={
+                            item.inboxState === 'done'
+                              ? 'text-amber-700 hover:underline font-semibold'
+                              : 'text-emerald-700 hover:underline font-semibold'
+                          }
+                        >
+                          {item.inboxState === 'done' ? 'إعادة فتح' : 'منجز'}
+                        </button>
+                      </div>
+                    </td>
                   </tr>
                 ))
               )}
@@ -417,57 +634,110 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
               <Tag className="w-3.5 h-3.5 text-sky-600" />
               تحديث بيانات الصفقة والمحادثة ({threads.find((t) => t.id === editingThreadId)?.leadName})
             </span>
-            <button type="button" onClick={() => setEditingThreadId('')} className="text-slate-500 hover:text-slate-900">
+            <button
+              type="button"
+              onClick={() => setEditingThreadId('')}
+              className="text-slate-500 hover:text-slate-900"
+            >
               إغلاق
             </button>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-            <input
-              type="number"
-              min={0}
-              placeholder="قيمة الصفقة ($)"
-              value={dealValueDraft || ''}
-              onChange={(e) => setDealValueDraft(Number(e.target.value) || 0)}
-              className="h-9 px-2.5 border border-slate-300 rounded-lg bg-white"
-            />
-            <input
-              type="text"
-              placeholder="الموظف المعيّن"
-              value={assigneeDraft}
-              onChange={(e) => setAssigneeDraft(e.target.value)}
-              className="h-9 px-2.5 border border-slate-300 rounded-lg bg-white"
-            />
-            <input
-              type="text"
-              placeholder="وسوم (مثال: مهم، عاجل)"
-              value={tagsDraft}
-              onChange={(e) => setTagsDraft(e.target.value)}
-              className="h-9 px-2.5 border border-slate-300 rounded-lg bg-white"
-            />
-            <input
-              type="datetime-local"
-              aria-label="تأجيل حتى"
-              value={snoozeDraft}
-              onChange={(e) => setSnoozeDraft(e.target.value)}
-              className="h-9 px-2.5 border border-slate-300 rounded-lg bg-white"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+            <div>
+              <label className="block text-[10px] text-slate-600 mb-0.5">قيمة الصفقة ($)</label>
+              <input
+                type="number"
+                min={0}
+                placeholder="0"
+                value={dealValueDraft || ''}
+                onChange={(e) => setDealValueDraft(Number(e.target.value) || 0)}
+                className="w-full h-9 px-2.5 border border-slate-300 rounded-lg bg-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] text-slate-600 mb-0.5">المشغّل المعيّن</label>
+              {operators.length > 0 ? (
+                <select
+                  value={assigneeDraft}
+                  onChange={(e) => setAssigneeDraft(e.target.value)}
+                  className="w-full h-9 px-2 border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="">غير معيّن</option>
+                  {operators.map((op) => (
+                    <option key={op.userId} value={op.displayName}>
+                      {op.displayName} ({op.roleSlug})
+                    </option>
+                  ))}
+                  {assigneeDraft && !operators.some((op) => op.displayName === assigneeDraft) && (
+                    <option value={assigneeDraft}>{assigneeDraft}</option>
+                  )}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  placeholder="اسم المشغل"
+                  value={assigneeDraft}
+                  onChange={(e) => setAssigneeDraft(e.target.value)}
+                  className="w-full h-9 px-2.5 border border-slate-300 rounded-lg bg-white"
+                />
+              )}
+            </div>
+            <div>
+              <label className="block text-[10px] text-slate-600 mb-0.5">وسوم (مفصولة بفاصلة)</label>
+              <input
+                type="text"
+                placeholder="مهم، عاجل"
+                value={tagsDraft}
+                onChange={(e) => setTagsDraft(e.target.value)}
+                className="w-full h-9 px-2.5 border border-slate-300 rounded-lg bg-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] text-slate-600 mb-0.5">اتفاقية الرد SLA (دقيقة)</label>
+              <input
+                type="number"
+                min={5}
+                max={10080}
+                value={slaMinutesDraft}
+                onChange={(e) => setSlaMinutesDraft(Math.max(5, Number(e.target.value) || 60))}
+                className="w-full h-9 px-2.5 border border-slate-300 rounded-lg bg-white font-mono-tabular"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] text-slate-600 mb-0.5">تأجيل حتى (اختياري)</label>
+              <input
+                type="datetime-local"
+                aria-label="تأجيل حتى"
+                value={snoozeDraft}
+                onChange={(e) => setSnoozeDraft(e.target.value)}
+                className="w-full h-9 px-2.5 border border-slate-300 rounded-lg bg-white"
+              />
+            </div>
           </div>
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={async () => {
-                await updateMeta(
+                const existing = metaByThread.get(editingThreadId);
+                const prevState = existing?.inbox_state ?? 'open';
+                const nextState = snoozeDraft
+                  ? 'snoozed'
+                  : prevState === 'snoozed'
+                  ? 'open'
+                  : prevState;
+                const ok = await updateMeta(
                   editingThreadId,
                   {
                     dealValue: dealValueDraft,
                     assigneeName: assigneeDraft.trim() || null,
                     tags: tagsDraft.split(',').map((t) => t.trim()).filter(Boolean),
                     snoozeUntil: snoozeDraft || null,
-                    inboxState: snoozeDraft ? 'snoozed' : 'open',
+                    slaMinutes: slaMinutesDraft,
+                    inboxState: nextState,
                   },
                   'تم تحديث تفاصيل CRM بنجاح.'
                 );
-                setEditingThreadId('');
+                if (ok) setEditingThreadId('');
               }}
               className="h-9 px-4 rounded-lg bg-slate-900 text-white font-semibold"
             >
@@ -476,8 +746,15 @@ export const InboxCrmPipelinePanel: React.FC<InboxCrmPipelinePanelProps> = ({ th
             <button
               type="button"
               onClick={async () => {
-                await updateMeta(editingThreadId, { inboxState: 'snoozed', snoozeUntil: new Date(Date.now() + 86400_000).toISOString().slice(0, 16) }, 'تم تأجيل المحادثة 24 ساعة.');
-                setEditingThreadId('');
+                const ok = await updateMeta(
+                  editingThreadId,
+                  {
+                    inboxState: 'snoozed',
+                    snoozeUntil: new Date(Date.now() + 86400_000).toISOString().slice(0, 16),
+                  },
+                  'تم تأجيل المحادثة 24 ساعة.'
+                );
+                if (ok) setEditingThreadId('');
               }}
               className="h-9 px-3 rounded-lg border border-amber-300 bg-amber-50 text-amber-800 font-semibold flex items-center gap-1"
             >

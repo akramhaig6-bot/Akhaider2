@@ -17,25 +17,41 @@ import { AdderAnalyticsPanel, FailedTargetsManagerPanel } from './AdderToolsPane
 export const GrowthResultsPanel: React.FC = () => {
   const [outcomes, setOutcomes] = useState<Array<Record<string, unknown>>>([]);
   const [audit, setAudit] = useState<Array<Record<string, unknown>>>([]);
-  const [retention, setRetention] = useState<{ overallD1Pct: number; overallD7Pct: number; overallChurnPct: number; sources: Array<Record<string, unknown>>; bestHours: Array<{ hour: number; added: number }> }>({ overallD1Pct: 0, overallD7Pct: 0, overallChurnPct: 0, sources: [], bestHours: [] });
+  const [retention, setRetention] = useState<{
+    overallD1Pct: number | null;
+    overallD7Pct: number | null;
+    overallPendingD1?: number;
+    overallPendingD7?: number;
+    overallChurnPct: number;
+    sources: Array<Record<string, unknown>>;
+    bestHours: Array<{ hour: number; added: number }>;
+  }>({ overallD1Pct: null, overallD7Pct: null, overallPendingD1: 0, overallPendingD7: 0, overallChurnPct: 0, sources: [], bestHours: [] });
   const [ghostCheck, setGhostCheck] = useState<{ isGhostSuspected: boolean; expectedDelta: number; actualDelta: number; lossRatioPct: number } | null>(null);
   const [notice, setNotice] = useState('');
 
   const load = async () => {
-    const [or, ar] = await Promise.all([apiFetch('/api/growth-hub/outcomes'), apiFetch('/api/growth-hub/audit-log')]);
-    if (or.ok) {
-      const d = await or.json();
-      setOutcomes(d.outcomes ?? []);
-      setRetention(d.retention ?? { overallD1Pct: 0, overallD7Pct: 0, overallChurnPct: 0, sources: [], bestHours: [] });
-      setGhostCheck(d.ghostCheck ?? null);
+    try {
+      const [or, ar] = await Promise.all([apiFetch('/api/growth-hub/outcomes'), apiFetch('/api/growth-hub/audit-log')]);
+      if (or.ok) {
+        const d = await or.json();
+        setOutcomes(d.outcomes ?? []);
+        setRetention(
+          d.retention ?? { overallD1Pct: null, overallD7Pct: null, overallPendingD1: 0, overallPendingD7: 0, overallChurnPct: 0, sources: [], bestHours: [] }
+        );
+        setGhostCheck(d.ghostCheck ?? null);
+      } else {
+        setNotice('تعذر تحميل سجل النتائج.');
+      }
+      if (ar.ok) setAudit((await ar.json()).audit ?? []);
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : 'تعذر الاتصال بالخادم.');
     }
-    if (ar.ok) setAudit((await ar.json()).audit ?? []);
   };
   useEffect(() => { void load(); }, []);
 
   const sendFeedback = async () => {
     const r = await apiFetch('/api/growth-hub/outcomes/feedback-suppression', { method: 'POST' });
-    const d = await r.json();
+    const d = await r.json().catch(() => ({}));
     setNotice(r.ok ? `تم إرسال ${d.sentToSuppression} سجل مرفوض/منسحب إلى قائمة عدم الإضافة (جودة البيانات).` : d.error || 'تعذر الإرسال.');
   };
 
@@ -45,11 +61,21 @@ export const GrowthResultsPanel: React.FC = () => {
         <div className="grid grid-cols-3 gap-3 text-center text-xs">
           <div className="bg-white border border-slate-200 rounded-xl px-4 py-2.5">
             <div className="text-slate-500">احتفاظ D1</div>
-            <div className="text-xl font-bold font-mono-tabular text-emerald-700">{retention.overallD1Pct}%</div>
+            <div className="text-xl font-bold font-mono-tabular text-emerald-700">
+              {retention.overallD1Pct === null ? '—' : `${retention.overallD1Pct}%`}
+            </div>
+            {retention.overallD1Pct === null && (
+              <div className="text-[10px] text-slate-500">قيد التحقق{retention.overallPendingD1 ? ` (${retention.overallPendingD1})` : ''}</div>
+            )}
           </div>
           <div className="bg-white border border-slate-200 rounded-xl px-4 py-2.5">
             <div className="text-slate-500">احتفاظ D7</div>
-            <div className="text-xl font-bold font-mono-tabular text-sky-700">{retention.overallD7Pct}%</div>
+            <div className="text-xl font-bold font-mono-tabular text-sky-700">
+              {retention.overallD7Pct === null ? '—' : `${retention.overallD7Pct}%`}
+            </div>
+            {retention.overallD7Pct === null && (
+              <div className="text-[10px] text-slate-500">قيد التحقق{retention.overallPendingD7 ? ` (${retention.overallPendingD7})` : ''}</div>
+            )}
           </div>
           <div className="bg-white border border-slate-200 rounded-xl px-4 py-2.5">
             <div className="text-slate-500">معدل التسرب</div>
@@ -133,27 +159,53 @@ export const GrowthResultsPanel: React.FC = () => {
 // 7.2 Eligible Accounts Matrix (Roles, Age Gate, Region, Retirement, Lock)
 // ============================================================================
 export const GrowthAccountsEligibilityPanel: React.FC = () => {
-  const [rows, setRows] = useState<Array<{ id: string; displayName: string; phone: string; state: string; healthScore: number; rampCap: number; dailyAddsUsed: number; meta: Record<string, unknown> }>>([]);
+  const [rows, setRows] = useState<
+    Array<{
+      id: string;
+      displayName: string;
+      phone: string;
+      state: string;
+      healthScore: number;
+      dailyAddsLimit?: number;
+      rampCap: number;
+      governingReasonAr?: string;
+      dailyAddsUsed: number;
+      meta: Record<string, unknown>;
+    }>
+  >([]);
+  const [saveMsg, setSaveMsg] = useState('');
+
   const load = async () => {
     const r = await apiFetch('/api/growth-hub/accounts-meta');
     if (r.ok) setRows((await r.json()).accounts ?? []);
+    else setSaveMsg('تعذر تحميل بيانات أهلية الحسابات.');
   };
   useEffect(() => { void load(); }, []);
 
   const updateMeta = async (id: string, patch: Record<string, unknown>) => {
+    setSaveMsg('');
     const r = await apiFetch(`/api/growth-hub/accounts-meta/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
     });
-    if (r.ok) await load();
+    if (r.ok) {
+      setSaveMsg('تم حفظ إعدادات أهلية الحساب.');
+      await load();
+    } else {
+      const d = await r.json().catch(() => ({}));
+      setSaveMsg(d.error || 'تعذر حفظ تعديل الحساب.');
+    }
   };
 
   return (
     <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-      <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-        <UserCheck className="w-4 h-4 text-sky-600" />
-        <span>مصفوفة أهلية الحسابات وأدوار الدعوة والسقف التصاعدي</span>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+          <UserCheck className="w-4 h-4 text-sky-600" />
+          <span>مصفوفة أهلية الحسابات وأدوار الدعوة والسقف الفعّال</span>
+        </div>
+        {saveMsg && <span className="text-xs font-semibold text-sky-700">{saveMsg}</span>}
       </div>
       {rows.length === 0 ? (
         <p className="text-xs text-slate-500">لا توجد حسابات مسجلة في مساحة العمل.</p>
@@ -163,38 +215,50 @@ export const GrowthAccountsEligibilityPanel: React.FC = () => {
             <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
               <tr>
                 <th className="py-2 px-2">الحساب</th>
-                <th className="py-2 px-2">الصحة / السقف التصاعدي</th>
+                <th className="py-2 px-2">الصحة / السقف الفعّال</th>
                 <th className="py-2 px-2">الدور</th>
                 <th className="py-2 px-2">المنطقة</th>
                 <th className="py-2 px-2">العمر (يوم)</th>
+                <th className="py-2 px-2">يوم التسخين</th>
+                <th className="py-2 px-2">جهات متبادلة</th>
                 <th className="py-2 px-2">مميز</th>
                 <th className="py-2 px-2">إيقاف في الدعوة</th>
                 <th className="py-2 px-2">تقاعد</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {rows.map((a) => (
-                <tr key={a.id}>
-                  <td className="py-2 px-2 font-mono-tabular font-semibold">{a.phone} <span className="text-slate-500 font-normal">({a.state})</span></td>
-                  <td className="py-2 px-2 font-mono-tabular">{a.healthScore}% · {a.dailyAddsUsed}/{a.rampCap}</td>
-                  <td className="py-2 px-2">
-                    <select value={String(a.meta.role ?? 'inviter')} onChange={(e) => void updateMeta(a.id, { role: e.target.value as GrowthAccountRole })} className="h-7 px-1.5 border border-slate-300 rounded bg-white">
-                      <option value="inviter">داعي</option>
-                      <option value="assistant">مساعد</option>
-                      <option value="backup">احتياطي</option>
-                    </select>
-                  </td>
-                  <td className="py-2 px-2">
-                    <input defaultValue={String(a.meta.region_code ?? '')} onBlur={(e) => void updateMeta(a.id, { region_code: e.target.value.trim().toUpperCase() })} placeholder="SA" className="w-14 h-7 px-1.5 border border-slate-300 rounded font-mono-tabular" />
-                  </td>
-                  <td className="py-2 px-2">
-                    <input type="number" min={0} defaultValue={Number(a.meta.age_days ?? 14)} onBlur={(e) => void updateMeta(a.id, { age_days: Number(e.target.value) || 0 })} className="w-14 h-7 px-1.5 border border-slate-300 rounded font-mono-tabular" />
-                  </td>
-                  <td className="py-2 px-2"><input type="checkbox" checked={Boolean(a.meta.is_premium)} onChange={(e) => void updateMeta(a.id, { is_premium: e.target.checked ? 1 : 0 })} className="accent-sky-600" /></td>
-                  <td className="py-2 px-2"><input type="checkbox" checked={Boolean(a.meta.paused_in_growth)} onChange={(e) => void updateMeta(a.id, { paused_in_growth: e.target.checked ? 1 : 0 })} className="accent-amber-600" /></td>
-                  <td className="py-2 px-2"><input type="checkbox" checked={Boolean(a.meta.is_retired)} onChange={(e) => void updateMeta(a.id, { is_retired: e.target.checked ? 1 : 0 })} className="accent-rose-600" /></td>
-                </tr>
-              ))}
+              {rows.map((a) => {
+                const effCap = a.dailyAddsLimit ?? a.rampCap;
+                return (
+                  <tr key={a.id}>
+                    <td className="py-2 px-2 font-mono-tabular font-semibold">{a.phone} <span className="text-slate-500 font-normal">({a.state})</span></td>
+                    <td className="py-2 px-2">
+                      <div className="font-mono-tabular font-semibold">{a.healthScore}% · {a.dailyAddsUsed}/{effCap}</div>
+                      <div className="text-[10px] text-slate-500">{a.governingReasonAr || `تصاعدي: ${a.rampCap}`}</div>
+                    </td>
+                    <td className="py-2 px-2">
+                      <select value={String(a.meta.role ?? 'inviter')} onChange={(e) => void updateMeta(a.id, { role: e.target.value as GrowthAccountRole })} className="h-7 px-1.5 border border-slate-300 rounded bg-white">
+                        <option value="inviter">داعي</option>
+                        <option value="assistant">مساعد</option>
+                        <option value="backup">احتياطي</option>
+                      </select>
+                    </td>
+                    <td className="py-2 px-2">
+                      <input key={`reg-${a.id}-${String(a.meta.region_code ?? '')}`} defaultValue={String(a.meta.region_code ?? '')} onBlur={(e) => { const v = e.target.value.trim().toUpperCase(); if (v !== String(a.meta.region_code ?? '')) void updateMeta(a.id, { region_code: v }); }} placeholder="SA" className="w-14 h-7 px-1.5 border border-slate-300 rounded font-mono-tabular" />
+                    </td>
+                    <td className="py-2 px-2">
+                      <input key={`age-${a.id}-${Number(a.meta.age_days ?? 14)}`} type="number" min={0} defaultValue={Number(a.meta.age_days ?? 14)} onBlur={(e) => { const v = Number(e.target.value) || 0; if (v !== Number(a.meta.age_days ?? 14)) void updateMeta(a.id, { age_days: v }); }} className="w-14 h-7 px-1.5 border border-slate-300 rounded font-mono-tabular" />
+                    </td>
+                    <td className="py-2 px-2">
+                      <input key={`day-${a.id}-${Number(a.meta.invite_day_index ?? 1)}`} type="number" min={1} max={30} defaultValue={Number(a.meta.invite_day_index ?? 1)} onBlur={(e) => { const v = Math.max(1, Number(e.target.value) || 1); if (v !== Number(a.meta.invite_day_index ?? 1)) void updateMeta(a.id, { invite_day_index: v }); }} className="w-12 h-7 px-1.5 border border-slate-300 rounded font-mono-tabular" />
+                    </td>
+                    <td className="py-2 px-2"><input type="checkbox" checked={Boolean(a.meta.mutual_contacts_only)} onChange={(e) => void updateMeta(a.id, { mutual_contacts_only: e.target.checked ? 1 : 0 })} className="accent-rose-600" /></td>
+                    <td className="py-2 px-2"><input type="checkbox" checked={Boolean(a.meta.is_premium)} onChange={(e) => void updateMeta(a.id, { is_premium: e.target.checked ? 1 : 0 })} className="accent-sky-600" /></td>
+                    <td className="py-2 px-2"><input type="checkbox" checked={Boolean(a.meta.paused_in_growth)} onChange={(e) => void updateMeta(a.id, { paused_in_growth: e.target.checked ? 1 : 0 })} className="accent-amber-600" /></td>
+                    <td className="py-2 px-2"><input type="checkbox" checked={Boolean(a.meta.is_retired)} onChange={(e) => void updateMeta(a.id, { is_retired: e.target.checked ? 1 : 0 })} className="accent-rose-600" /></td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -220,6 +284,7 @@ export const GrowthOnboardingAndCompliancePanel: React.FC = () => {
   const [reasonFilter, setReasonFilter] = useState('all');
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkText, setBulkText] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
 
   const loadSuppression = async (sf = scopeFilter, q = searchQ, rf = reasonFilter) => {
@@ -248,7 +313,8 @@ export const GrowthOnboardingAndCompliancePanel: React.FC = () => {
 
   const save = async () => {
     const r = await apiFetch('/api/growth-hub/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings) });
-    setNotice(r.ok ? 'تم حفظ إعدادات استقبال الأعضاء والامتثال.' : 'تعذر الحفظ.');
+    const d = await r.json().catch(() => ({}));
+    setNotice(r.ok ? 'تم حفظ إعدادات استقبال الأعضاء والامتثال.' : (d.error || 'تعذر الحفظ.'));
   };
 
   const addSup = async (e: React.FormEvent) => {
@@ -286,7 +352,7 @@ export const GrowthOnboardingAndCompliancePanel: React.FC = () => {
   };
 
   const scopeLabel = (s?: string) =>
-    s === 'global' ? 'شامل (Global)' : s === 'dm' ? 'الرسائل فقط (DM)' : 'الإضافة فقط (Adder)';
+    s === 'global' ? 'شامل (Global)' : s === 'dm' ? 'الرسائل فقط (DM)' : 'الإضافة فقط (adder_only)';
   const reasonEntries = Object.entries(reasonCounts).sort((a, b) => b[1] - a[1]);
   const totalReasons = reasonEntries.reduce((sum, [, c]) => sum + c, 0);
   const donutColors = ['#0284c7', '#e11d48', '#d97706', '#059669', '#7c3aed', '#64748b'];
@@ -309,6 +375,9 @@ export const GrowthOnboardingAndCompliancePanel: React.FC = () => {
             <span>استقبال الأعضاء (الترحيب / القواعد / Captcha / مكافحة السبام)</span>
           </div>
           <button type="button" onClick={() => void save()} className="h-9 px-4 rounded-lg bg-sky-600 text-white font-semibold flex items-center gap-1.5"><Save className="w-3.5 h-3.5" /> حفظ الإعدادات</button>
+        </div>
+        <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+          <strong>ملاحظة تشغيلية:</strong> هذه القيم تُحفظ كقوالب سياسة جاهزة — بانتظار ربط Webhook لبوت الإدارة لتنفيذ الترحيب وتثبيت القواعد والكابتشا تلقائياً على تيليغرام.
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
           {[
@@ -356,6 +425,20 @@ export const GrowthOnboardingAndCompliancePanel: React.FC = () => {
           <label className="flex items-center gap-1.5 cursor-pointer"><input type="checkbox" checked={settings.consentFirstPriority} onChange={(e) => setSettings({ ...settings, consentFirstPriority: e.target.checked })} className="accent-emerald-600" /><span>أولوية الموافقة المسبقة (الروابط أولاً)</span></label>
           <label className="flex items-center gap-1.5 cursor-pointer"><input type="checkbox" checked={settings.termsNoticePerTarget} onChange={(e) => setSettings({ ...settings, termsNoticePerTarget: e.target.checked })} className="accent-emerald-600" /><span>إشعار الشروط ومخاطر البلاغ لكل هدف</span></label>
           <label className="flex items-center gap-1.5 cursor-pointer"><input type="checkbox" checked={settings.defaultFilters.excludeMinorKeywords} onChange={(e) => setSettings({ ...settings, defaultFilters: { ...settings.defaultFilters, excludeMinorKeywords: e.target.checked } })} className="accent-emerald-600" /><span>تفعيل حارس القاصرين</span></label>
+        </div>
+        <div className="space-y-1">
+          <label className="block font-semibold text-slate-700">كلمات حارس القاصرين (مفصولة بفاصلة — يُفعّل عند الحفظ أعلاه):</label>
+          <input
+            value={(settings.minorKeywords ?? []).join(', ')}
+            onChange={(e) =>
+              setSettings({
+                ...settings,
+                minorKeywords: e.target.value.split(',').map((w) => w.trim()).filter(Boolean),
+              })
+            }
+            className="w-full h-9 px-2.5 border border-slate-300 rounded-lg bg-white"
+            placeholder="قاصر, طفل, minor, underage"
+          />
         </div>
 
         <form onSubmit={addSup} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
@@ -412,10 +495,9 @@ export const GrowthOnboardingAndCompliancePanel: React.FC = () => {
                 className="h-8 px-2 border border-slate-200 rounded-lg bg-white"
               >
                 <option value="all">كل النطاقات</option>
-                <option value="global">Global</option>
-                <option value="adder_only">Adder Only</option>
-                <option value="adder">Adder</option>
-                <option value="dm">DM Only</option>
+                <option value="global">شامل (global)</option>
+                <option value="adder_only">الإضافة فقط (adder_only)</option>
+                <option value="dm">الرسائل فقط (dm)</option>
               </select>
               <select
                 aria-label="تصفية بالسبب"
@@ -452,34 +534,76 @@ export const GrowthOnboardingAndCompliancePanel: React.FC = () => {
                     <tr key={s.id}>
                       <td className="py-1.5 px-2.5 font-mono-tabular font-semibold">{s.match_value}</td>
                       <td className="py-1.5 px-2.5">
-                        <span className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold ${
-                          s.scope === 'global'
-                            ? 'bg-rose-50 text-rose-700 border-rose-200'
-                            : s.scope === 'dm'
-                            ? 'bg-violet-50 text-violet-700 border-violet-200'
-                            : 'bg-amber-50 text-amber-800 border-amber-200'
-                        }`}>
-                          {scopeLabel(s.scope)}
-                        </span>
+                        <select
+                          aria-label={`نطاق ${s.match_value}`}
+                          value={s.scope === 'adder' ? 'adder_only' : (s.scope || 'adder_only')}
+                          onChange={async (e) => {
+                            const r = await apiFetch(`/api/growth-hub/suppression/${s.id}`, {
+                              method: 'PUT',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ scope: e.target.value }),
+                            });
+                            const data = await r.json().catch(() => ({}));
+                            if (r.ok) {
+                              setSuppression(data.entries ?? []);
+                              setReasonCounts(data.reasonCounts ?? {});
+                              setNotice(`تم تحديث نطاق المنع لـ ${s.match_value}.`);
+                            } else {
+                              setNotice(data.error || 'تعذر تحديث النطاق.');
+                            }
+                          }}
+                          className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold bg-white ${
+                            s.scope === 'global'
+                              ? 'text-rose-700 border-rose-200'
+                              : s.scope === 'dm'
+                              ? 'text-violet-700 border-violet-200'
+                              : 'text-amber-800 border-amber-200'
+                          }`}
+                        >
+                          <option value="adder_only">{scopeLabel('adder_only')}</option>
+                          <option value="global">{scopeLabel('global')}</option>
+                          <option value="dm">{scopeLabel('dm')}</option>
+                        </select>
                       </td>
                       <td className="py-1.5 px-2.5 text-slate-600">{s.reason}</td>
                       <td className="py-1.5 px-2.5 text-slate-500">{s.added_by === 'auto' ? 'آلي' : 'يدوي'}</td>
                       <td className="py-1.5 px-2.5">
-                        <button
-                          type="button"
-                          aria-label={`حذف ${s.match_value}`}
-                          onClick={async () => {
-                            const r = await apiFetch(`/api/growth-hub/suppression/${s.id}`, { method: 'DELETE' });
-                            if (r.ok) {
-                              const data = await r.json();
-                              setSuppression(data.entries ?? []);
-                              setReasonCounts(data.reasonCounts ?? {});
-                            }
-                          }}
-                          className="text-slate-400 hover:text-rose-600 p-1"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {s.scope === 'global' && confirmDeleteId !== s.id ? (
+                          <button
+                            type="button"
+                            aria-label={`طلب حذف ${s.match_value}`}
+                            onClick={() => setConfirmDeleteId(s.id)}
+                            className="text-slate-400 hover:text-rose-600 p-1"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              aria-label={`حذف ${s.match_value}`}
+                              onClick={async () => {
+                                const r = await apiFetch(`/api/growth-hub/suppression/${s.id}`, { method: 'DELETE' });
+                                const data = await r.json().catch(() => ({}));
+                                if (r.ok) {
+                                  setSuppression(data.entries ?? []);
+                                  setReasonCounts(data.reasonCounts ?? {});
+                                  setConfirmDeleteId(null);
+                                  setNotice(`تم حذف ${s.match_value} من القائمة.`);
+                                } else {
+                                  setNotice(data.error || 'تعذر الحذف (حذف القيد الشامل متاح للمالك والمدير فقط).');
+                                  setConfirmDeleteId(null);
+                                }
+                              }}
+                              className={s.scope === 'global' ? 'px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-semibold' : 'text-slate-400 hover:text-rose-600 p-1'}
+                            >
+                              {s.scope === 'global' ? 'تأكيد' : <Trash2 className="w-3.5 h-3.5" />}
+                            </button>
+                            {s.scope === 'global' && (
+                              <button type="button" onClick={() => setConfirmDeleteId(null)} className="text-[10px] text-slate-500">إلغاء</button>
+                            )}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -545,14 +669,22 @@ export const GrowthSettingsPanel: React.FC = () => {
   }, []);
 
   const save = async (applyPreset?: GrowthPacingPreset) => {
-    const r = await apiFetch('/api/growth-hub/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(applyPreset ? { ...settings, applyPreset } : settings),
-    });
-    if (r.ok) {
-      setSettings((await r.json()).settings);
-      setNotice('تم حفظ إعدادات النمو وسياسات الأخطاء.');
+    setNotice('');
+    try {
+      const r = await apiFetch('/api/growth-hub/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(applyPreset ? { ...settings, applyPreset } : settings),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        setSettings(d.settings);
+        setNotice('تم حفظ إعدادات النمو وسياسات الأخطاء.');
+      } else {
+        setNotice(d.error || 'تعذر الحفظ — يتطلب صلاحية المالك أو المدير.');
+      }
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : 'فشل الاتصال بالخادم.');
     }
   };
 
@@ -573,11 +705,26 @@ export const GrowthSettingsPanel: React.FC = () => {
           <div><label className="block text-slate-600 mb-1">حجم الدفعة (1–5)</label><input type="number" min={1} max={5} value={settings.pacing.batchSize} onChange={(e) => setSettings({ ...settings, pacing: { ...settings.pacing, batchSize: Number(e.target.value) || 3 } })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
           <div><label className="block text-slate-600 mb-1">سقف يومي عملي</label><input type="number" min={1} max={50} value={settings.pacing.dailyCapHardMax} onChange={(e) => setSettings({ ...settings, pacing: { ...settings.pacing, dailyCapHardMax: Number(e.target.value) || 35 } })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
           <div><label className="block text-slate-600 mb-1">سقف المحاولات اليومي</label><input type="number" min={10} max={300} value={settings.pacing.attemptsCapPerAccount} onChange={(e) => setSettings({ ...settings, pacing: { ...settings.pacing, attemptsCapPerAccount: Number(e.target.value) || 120 } })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
+          <div><label className="block text-slate-600 mb-1">السقف اليومي للوجهة</label><input type="number" min={10} max={500} value={settings.pacing.dailyDestinationCap} onChange={(e) => setSettings({ ...settings, pacing: { ...settings.pacing, dailyDestinationCap: Number(e.target.value) || 150 } })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
+          <div><label className="block text-slate-600 mb-1">فاصل الدفعات الأدنى (ث)</label><input type="number" min={15} max={1800} value={settings.pacing.pauseBetweenBatchesMinSec} onChange={(e) => setSettings({ ...settings, pacing: { ...settings.pacing, pauseBetweenBatchesMinSec: Number(e.target.value) || 60 } })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
+          <div><label className="block text-slate-600 mb-1">فاصل الدفعات الأقصى (ث)</label><input type="number" min={20} max={3600} value={settings.pacing.pauseBetweenBatchesMaxSec} onChange={(e) => setSettings({ ...settings, pacing: { ...settings.pacing, pauseBetweenBatchesMaxSec: Number(e.target.value) || 120 } })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
+          <div><label className="block text-slate-600 mb-1">عتبة إيقاف FloodWait (ث)</label><input type="number" min={30} max={86400} value={settings.pacing.floodWaitPauseThresholdSec} onChange={(e) => setSettings({ ...settings, pacing: { ...settings.pacing, floodWaitPauseThresholdSec: Number(e.target.value) || 500 } })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
+          <div><label className="block text-slate-600 mb-1">إيقاف عند أخطاء متتالية</label><input type="number" min={1} max={50} value={settings.pacing.consecutiveErrorsStopLimit} onChange={(e) => setSettings({ ...settings, pacing: { ...settings.pacing, consecutiveErrorsStopLimit: Number(e.target.value) || 5 } })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
           <div><label className="block text-slate-600 mb-1">تهدئة PeerFlood (ساعة)</label><input type="number" min={24} max={168} value={settings.pacing.peerFloodCooldownHours} onChange={(e) => setSettings({ ...settings, pacing: { ...settings.pacing, peerFloodCooldownHours: Number(e.target.value) || 48 } })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
           <div><label className="block text-slate-600 mb-1">حجر بعد (عدد قيود)</label><input type="number" min={1} max={10} value={settings.pacing.quarantineAfterRestrictions} onChange={(e) => setSettings({ ...settings, pacing: { ...settings.pacing, quarantineAfterRestrictions: Number(e.target.value) || 3 } })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
           <div><label className="block text-slate-600 mb-1">تقاعد تلقائي بعد قيود</label><input type="number" min={2} max={20} value={settings.autoRetireAfterRestrictions} onChange={(e) => setSettings({ ...settings, autoRetireAfterRestrictions: Number(e.target.value) || 5 })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
           <div><label className="block text-slate-600 mb-1">بوابة عمر الحساب (يوم)</label><input type="number" min={0} max={365} value={settings.minAccountAgeDays} onChange={(e) => setSettings({ ...settings, minAccountAgeDays: Number(e.target.value) || 7 })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
+          <div><label className="block text-slate-600 mb-1">الحد الأدنى للصحة (%)</label><input type="number" min={0} max={100} value={settings.minHealthScore} onChange={(e) => setSettings({ ...settings, minHealthScore: Math.max(0, Math.min(100, Number(e.target.value) || 65)) })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
           <div><label className="block text-slate-600 mb-1">الاحتفاظ بالبيانات (يوم)</label><input type="number" min={7} max={3650} value={settings.retentionDays} onChange={(e) => setSettings({ ...settings, retentionDays: Number(e.target.value) || 90 })} className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular" /></div>
+          <label className="col-span-2 flex items-center gap-2 pt-5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.pacing.scaleQuotaByHealth}
+              onChange={(e) => setSettings({ ...settings, pacing: { ...settings.pacing, scaleQuotaByHealth: e.target.checked } })}
+              className="accent-sky-600 w-4 h-4"
+            />
+            <span>تقليص السقف اليومي تلقائياً حسب درجة صحة الحساب</span>
+          </label>
         </div>
       </section>
 

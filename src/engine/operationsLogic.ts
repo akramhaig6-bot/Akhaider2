@@ -658,11 +658,38 @@ export function detectOptOutKeyword(text: string): string | null {
   return null;
 }
 
+export function validateSafeRegex(pattern: string): { valid: boolean; reason?: string } {
+  const clean = (pattern || '').trim();
+  if (!clean) return { valid: false, reason: 'النمط فارغ.' };
+  if (clean.length > 120) {
+    return { valid: false, reason: 'طول التعبير النمطي يتجاوز الحد الآمن (120 حرفاً).' };
+  }
+  // Reject backreferences which can trigger exponential backtracking
+  if (/\\[1-9]/.test(clean)) {
+    return { valid: false, reason: 'يُمنع استخدام المراجع الخلفية (Backreferences) داخل Regex حمايةً للخادم.' };
+  }
+  // Reject nested quantifiers such as (a+)+, (a*)+, (a+)*, (a{2,})+
+  if (/\([^)]*[+*][^)]*\)\s*[+*{]/.test(clean)) {
+    return { valid: false, reason: 'نمط Regex غير آمن (تكرار متداخل قد يسبب بطءاً أو تعليقاً للخادم — ReDoS).' };
+  }
+  // Reject excessive alternation groups
+  const pipes = (clean.match(/\|/g) || []).length;
+  if (pipes > 12) {
+    return { valid: false, reason: 'عدد الخيارات البديلة (|) داخل Regex يتجاوز الحد الآمن (12).' };
+  }
+  try {
+    new RegExp(clean, 'i');
+    return { valid: true };
+  } catch {
+    return { valid: false, reason: 'صيغة التعبير النمطي (Regex) غير صحيحة.' };
+  }
+}
+
 export function matchAutoResponderRule(
   text: string,
   rules: Array<{ matchMode: 'contains' | 'exact' | 'regex' | 'any'; pattern: string; enabled: boolean; priority: number }>
 ): number {
-  const input = (text || '').trim();
+  const input = (text || '').trim().slice(0, 1000);
   const sorted = rules
     .map((r, idx) => ({ r, idx }))
     .filter(({ r }) => r.enabled)
@@ -674,6 +701,8 @@ export function matchAutoResponderRule(
     if (r.matchMode === 'exact' && input.toLowerCase() === r.pattern.trim().toLowerCase()) return idx;
     if (r.matchMode === 'contains' && input.toLowerCase().includes(r.pattern.trim().toLowerCase())) return idx;
     if (r.matchMode === 'regex') {
+      const safeCheck = validateSafeRegex(r.pattern);
+      if (!safeCheck.valid) continue;
       try {
         if (new RegExp(r.pattern, 'i').test(input)) return idx;
       } catch {
@@ -683,6 +712,247 @@ export function matchAutoResponderRule(
   }
   return -1;
 }
+
+export type OrchestratedReplyAction =
+  | 'opt_out'
+  | 'blocked'
+  | 'suppressed_by_crm'
+  | 'loop_guarded'
+  | 'handoff_human'
+  | 'draft'
+  | 'auto_reply'
+  | 'gemini_reply'
+  | 'none';
+
+export function evaluateAutoReplyOrchestration(params: {
+  incomingText: string;
+  isBlacklisted?: boolean;
+  crmMeta?: { dealStage?: string; inboxState?: string; snoozeUntil?: string | null };
+  inWorkHours?: boolean;
+  autoReplyCount?: number;
+  maxRepliesPerThread?: number;
+  lastAutoReplyAt?: string | null;
+  cooldownMinutes?: number;
+  nowMs?: number;
+  rules: Array<{
+    id?: string;
+    name?: string;
+    matchMode: 'contains' | 'exact' | 'regex' | 'any';
+    pattern: string;
+    action: 'auto_reply' | 'draft' | 'handoff_human' | 'opt_out';
+    responseText?: string;
+    businessHoursOnly?: boolean;
+    enabled: boolean;
+    priority: number;
+  }>;
+  geminiEnabled: boolean;
+}): {
+  action: OrchestratedReplyAction;
+  allowGemini: boolean;
+  optOutKeyword: string | null;
+  matchedRuleIndex: number;
+  responseText: string;
+  reason: string;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const inWorkHours = params.inWorkHours !== false;
+
+  // 1. Opt-out guard ALWAYS wins first
+  const optOutHit = detectOptOutKeyword(params.incomingText);
+  if (optOutHit) {
+    return {
+      action: 'opt_out',
+      allowGemini: false,
+      optOutKeyword: optOutHit,
+      matchedRuleIndex: -1,
+      responseText: '',
+      reason: `تم رصد عبارة إلغاء اشتراك («${optOutHit}») — إيقاف فوري لكل الردود.`,
+    };
+  }
+
+  // 2. Blacklist / Suppression list
+  if (params.isBlacklisted) {
+    return {
+      action: 'blocked',
+      allowGemini: false,
+      optOutKeyword: null,
+      matchedRuleIndex: -1,
+      responseText: '',
+      reason: 'المرسل محجوب في القائمة السوداء أو قائمة الاستبعاد.',
+    };
+  }
+
+  // 3. CRM stage & Inbox state guard
+  if (params.crmMeta) {
+    const stage = String(params.crmMeta.dealStage || '').toLowerCase();
+    const state = String(params.crmMeta.inboxState || '').toLowerCase();
+    if (stage === 'unsubscribed' || stage === 'lost' || stage === 'won') {
+      return {
+        action: 'suppressed_by_crm',
+        allowGemini: false,
+        optOutKeyword: null,
+        matchedRuleIndex: -1,
+        responseText: '',
+        reason: `المحادثة في مرحلة مغلقة (${stage}) — تم منع الرد التلقائي.`,
+      };
+    }
+    if (state === 'done' || state === 'archived') {
+      return {
+        action: 'suppressed_by_crm',
+        allowGemini: false,
+        optOutKeyword: null,
+        matchedRuleIndex: -1,
+        responseText: '',
+        reason: `المحادثة ${state === 'archived' ? 'مؤرشفة' : 'منجزة'} — تم منع الرد التلقائي.`,
+      };
+    }
+    if (state === 'snoozed' && params.crmMeta.snoozeUntil) {
+      const snTs = Date.parse(params.crmMeta.snoozeUntil);
+      if (Number.isFinite(snTs) && snTs > nowMs) {
+        return {
+          action: 'suppressed_by_crm',
+          allowGemini: false,
+          optOutKeyword: null,
+          matchedRuleIndex: -1,
+          responseText: '',
+          reason: 'المحادثة مؤجلة حالياً — تم تأجيل الرد الآلي.',
+        };
+      }
+    }
+  }
+
+  // 4. Loop prevention (max auto-replies per thread + cooldown)
+  const maxReplies = Math.max(1, Math.min(20, Number(params.maxRepliesPerThread ?? 3)));
+  if ((params.autoReplyCount ?? 0) >= maxReplies) {
+    return {
+      action: 'loop_guarded',
+      allowGemini: false,
+      optOutKeyword: null,
+      matchedRuleIndex: -1,
+      responseText: '',
+      reason: `تم بلوغ الحد الأقصى للردود الآلية المتتالية (${maxReplies}).`,
+    };
+  }
+  const cooldownMin = Math.max(0, Number(params.cooldownMinutes ?? 2));
+  if (cooldownMin > 0 && params.lastAutoReplyAt) {
+    const lastTs = Date.parse(params.lastAutoReplyAt);
+    if (Number.isFinite(lastTs) && nowMs - lastTs < cooldownMin * 60_000) {
+      return {
+        action: 'loop_guarded',
+        allowGemini: false,
+        optOutKeyword: null,
+        matchedRuleIndex: -1,
+        responseText: '',
+        reason: `فترة التهدئة للرد الآلي نشطة (${cooldownMin} دقيقة).`,
+      };
+    }
+  }
+
+  // 5. Explicit auto-responder rules (filtering out business_hours_only outside schedule)
+  const eligibleRules = params.rules.map((r) => ({
+    ...r,
+    enabled: Boolean(r.enabled && (!r.businessHoursOnly || inWorkHours)),
+  }));
+  const matchedIdx = matchAutoResponderRule(params.incomingText, eligibleRules);
+  if (matchedIdx >= 0) {
+    const hit = params.rules[matchedIdx];
+    return {
+      action: hit.action,
+      allowGemini: false,
+      optOutKeyword: null,
+      matchedRuleIndex: matchedIdx,
+      responseText: (hit.responseText || '').trim(),
+      reason: `طابقت القاعدة «${hit.name || matchedIdx + 1}» (${hit.action}).`,
+    };
+  }
+
+  // 6. Gemini fallback ONLY when enabled, inside work hours, and no rule matched
+  if (params.geminiEnabled && inWorkHours) {
+    return {
+      action: 'gemini_reply',
+      allowGemini: true,
+      optOutKeyword: null,
+      matchedRuleIndex: -1,
+      responseText: '',
+      reason: 'لم تطابق أي قاعدة صريحة — مؤهل للرد الذكي عبر Gemini.',
+    };
+  }
+
+  return {
+    action: 'none',
+    allowGemini: false,
+    optOutKeyword: null,
+    matchedRuleIndex: -1,
+    responseText: '',
+    reason: inWorkHours ? 'لا توجد قاعدة مطابقة والرد الذكي معطّل.' : 'خارج ساعات العمل المحددة.',
+  };
+}
+
+export function computeSlaStatus(params: {
+  updatedAtIso?: string | null;
+  slaMinutes?: number;
+  inboxState?: string;
+  dealStage?: string;
+  hasUnread?: boolean;
+  nowMs?: number;
+}): { status: 'ok' | 'warning' | 'breached' | 'closed'; elapsedMinutes: number; remainingMinutes: number; slaMinutes: number } {
+  const slaMinutes = Math.max(5, Number(params.slaMinutes ?? 60));
+  const stage = String(params.dealStage || '').toLowerCase();
+  const state = String(params.inboxState || '').toLowerCase();
+  if (stage === 'won' || stage === 'lost' || stage === 'unsubscribed' || state === 'done' || state === 'archived') {
+    return { status: 'closed', elapsedMinutes: 0, remainingMinutes: slaMinutes, slaMinutes };
+  }
+  if (!params.hasUnread) {
+    return { status: 'ok', elapsedMinutes: 0, remainingMinutes: slaMinutes, slaMinutes };
+  }
+  const nowMs = params.nowMs ?? Date.now();
+  const normalizedIso = params.updatedAtIso
+    ? (params.updatedAtIso.includes('T') ? params.updatedAtIso : params.updatedAtIso.replace(' ', 'T') + 'Z')
+    : '';
+  const startMs = normalizedIso ? Date.parse(normalizedIso) : NaN;
+  if (!Number.isFinite(startMs)) {
+    return { status: 'ok', elapsedMinutes: 0, remainingMinutes: slaMinutes, slaMinutes };
+  }
+  const elapsedMinutes = Math.max(0, Math.round((nowMs - startMs) / 60_000));
+  const remainingMinutes = slaMinutes - elapsedMinutes;
+  const status = remainingMinutes < 0 ? 'breached' : remainingMinutes <= Math.max(10, Math.round(slaMinutes * 0.25)) ? 'warning' : 'ok';
+  return { status, elapsedMinutes, remainingMinutes, slaMinutes };
+}
+
+export function estimateSpintaxVariations(template: string): number {
+  const clean = (template || '').trim();
+  if (!clean) return 0;
+  let total = 1;
+  const matches = clean.match(/\{([^{}]+)\}/g) || [];
+  for (const m of matches) {
+    const inner = m.slice(1, -1);
+    if (!inner.includes('|')) continue;
+    const count = inner.split('|').filter((p) => p.trim().length > 0).length;
+    if (count > 1) total = Math.min(1_000_000, total * count);
+  }
+  return total;
+}
+
+export function sanitizeAiPromptInput(text: string, maxLen = 600): string {
+  const cleaned = String(text || '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+  return cleaned;
+}
+
+export function isWithinDailyDmCap(account: { dailyDmsUsed?: number; dailyDmsCap?: number }): {
+  allowed: boolean;
+  used: number;
+  cap: number;
+  remaining: number;
+} {
+  const used = Math.max(0, Number(account.dailyDmsUsed ?? 0));
+  const cap = Math.max(0, Number(account.dailyDmsCap ?? 0));
+  if (cap === 0) return { allowed: false, used, cap, remaining: 0 };
+  return { allowed: used < cap, used, cap, remaining: Math.max(0, cap - used) };
+}
+
 
 // ============================================================================
 // 7. Forwarder / Reposter Text Transformation (Domain 10)

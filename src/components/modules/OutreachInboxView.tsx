@@ -1,6 +1,26 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Bot, Clock, Forward, Inbox, MessageSquarePlus, RefreshCw, Rocket, Send, ShieldBan, Sparkles } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Bot,
+  CheckCircle2,
+  Clock,
+  Forward,
+  Inbox,
+  MessageSquarePlus,
+  Paperclip,
+  PauseCircle,
+  PlayCircle,
+  RefreshCw,
+  Rocket,
+  Send,
+  ShieldBan,
+  Sparkles,
+} from 'lucide-react';
 import { resolveSpintax } from '../../engine/omniLogic';
+import {
+  auditFirstMessagePolicy,
+  estimateSpintaxVariations,
+} from '../../engine/operationsLogic';
 import { OutreachCrmExtensionsPanel } from './ops/OutreachCrmExtensionsPanel';
 import { InboxCrmPipelinePanel } from './ops/InboxCrmPipelinePanel';
 import type {
@@ -28,6 +48,24 @@ interface OutreachInboxViewProps {
   onRefreshState: () => Promise<void>;
 }
 
+interface QuickTemplate {
+  id: string;
+  name: string;
+  category: string;
+  body: string;
+}
+
+interface DryRunPreview {
+  eligibleCount: number;
+  willSendCount: number;
+  truncatedCount: number;
+  skippedBlacklisted: number;
+  skippedInvalid: number;
+  eligibleWorkersCount: number;
+  estimatedMinutes: number;
+  killSwitchActive?: boolean;
+}
+
 const DEFAULT_STEPS: FollowUpStep[] = [
   { delayHours: 24, message: '' },
   { delayHours: 48, message: '' },
@@ -51,23 +89,32 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
 }) => {
   const connectedAccounts = useMemo(() => accounts.filter((a) => a.hasConnectedSession), [accounts]);
   const dmQueue = useMemo(() => leads.filter((l) => l.inDmFallbackQueue), [leads]);
+  const inboxTopRef = useRef<HTMLDivElement | null>(null);
 
-  // 7.1 Real DM Campaigns + Spintax + Forward + Neurocommenting
+  // 8.1 Real DM Campaigns + Spintax + Forward + Neurocommenting
   const [spintaxTemplate, setSpintaxTemplate] = useState(
     '{مرحباً|أهلاً بك|تحية طيبة} {الاسم}، نود مشاركتك تفاصيل المبادرة.'
   );
   const [spintaxTopic, setSpintaxTopic] = useState('');
   const [senderAccId, setSenderAccId] = useState('');
+  const [senderMode, setSenderMode] = useState<'single' | 'rotation'>('single');
+  const [recipientSource, setRecipientSource] = useState<'staged' | 'dmFallback' | 'allLeads'>(
+    stagedLeadIds && stagedLeadIds.length > 0 ? 'staged' : 'dmFallback'
+  );
+  const [bypassTrustGate, setBypassTrustGate] = useState(false);
   const [aiSpintaxLoading, setAiSpintaxLoading] = useState(false);
   const [aiSpintaxError, setAiSpintaxError] = useState('');
   const [useForward, setUseForward] = useState(false);
   const [forwardChannel, setForwardChannel] = useState('');
   const [forwardMsgId, setForwardMsgId] = useState('');
+  const [forwardWithText, setForwardWithText] = useState(false);
   const [dmBusy, setDmBusy] = useState(false);
   const [dmStatus, setDmStatus] = useState('');
   const [dmError, setDmError] = useState('');
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewData, setPreviewData] = useState<DryRunPreview | null>(null);
 
-  // AI Neurocommenting (7.1)
+  // AI Neurocommenting (8.1)
   const [neuroAccId, setNeuroAccId] = useState('');
   const [neuroChannel, setNeuroChannel] = useState('');
   const [neuroMsgId, setNeuroMsgId] = useState('');
@@ -77,21 +124,37 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
   const [neuroMsg, setNeuroMsg] = useState('');
   const [neuroErr, setNeuroErr] = useState('');
 
-  // 7.2 Persisted Multi-Step Follow-up sequence + Gemini Auto-Responder
+  // 8.2 Persisted Multi-Step Follow-up sequence (up to 5 steps) + Gemini Auto-Responder
   const [seqEnabled, setSeqEnabled] = useState(followUpRule.enabled);
   const [steps, setSteps] = useState<FollowUpStep[]>(DEFAULT_STEPS);
+  const [stopOnReply, setStopOnReply] = useState(followUpRule.stopOnReply !== false);
+  const [stopOnOptOut, setStopOnOptOut] = useState(followUpRule.stopOnOptOut !== false);
+  const [stopOnCrmClosed, setStopOnCrmClosed] = useState(followUpRule.stopOnCrmClosed !== false);
+  const [perAccountDailyCap, setPerAccountDailyCap] = useState(followUpRule.perAccountDailyCap ?? 15);
   const [seqSaving, setSeqSaving] = useState(false);
   const [seqSaved, setSeqSaved] = useState('');
   const [seqError, setSeqError] = useState('');
 
   const [arEnabled, setArEnabled] = useState(autoResponderRule.enabled);
   const [arContext, setArContext] = useState(autoResponderRule.promptContext);
+  const [arMaxReplies, setArMaxReplies] = useState(autoResponderRule.maxRepliesPerThread ?? 2);
+  const [arCooldownMin, setArCooldownMin] = useState(autoResponderRule.cooldownMinutes ?? 10);
   const [arSaving, setArSaving] = useState(false);
   const [arMsg, setArMsg] = useState('');
   const [arErr, setArErr] = useState('');
 
   useEffect(() => {
+    if (stagedLeadIds && stagedLeadIds.length > 0) {
+      setRecipientSource('staged');
+    }
+  }, [stagedLeadIds]);
+
+  useEffect(() => {
     setSeqEnabled(followUpRule.enabled);
+    setStopOnReply(followUpRule.stopOnReply !== false);
+    setStopOnOptOut(followUpRule.stopOnOptOut !== false);
+    setStopOnCrmClosed(followUpRule.stopOnCrmClosed !== false);
+    setPerAccountDailyCap(followUpRule.perAccountDailyCap ?? 15);
     const incoming =
       followUpRule.steps && followUpRule.steps.length > 0
         ? followUpRule.steps
@@ -110,24 +173,44 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
   useEffect(() => {
     setArEnabled(autoResponderRule.enabled);
     setArContext(autoResponderRule.promptContext);
+    setArMaxReplies(autoResponderRule.maxRepliesPerThread ?? 2);
+    setArCooldownMin(autoResponderRule.cooldownMinutes ?? 10);
   }, [autoResponderRule]);
 
-  // 7.3 Real Unified Inbox + CRM Notes + Search + Blacklist
+  // 13.1 Real Unified Inbox + Per-Thread Drafts + Dirty-Guarded Notes + Snippets + Blacklist Scope
   const [activeThreadId, setActiveThreadId] = useState(threads[0]?.id ?? '');
   const [threadSearch, setThreadSearch] = useState('');
   const [threadFilter, setThreadFilter] = useState<'all' | 'new' | 'replied' | 'converted'>('all');
   const [notesDraft, setNotesDraft] = useState('');
+  const [notesDirty, setNotesDirty] = useState(false);
   const [notesSaving, setNotesSaving] = useState(false);
   const [crmNotice, setCrmNotice] = useState('');
+  const [crmErr, setCrmErr] = useState('');
+  const [blacklistScope, setBlacklistScope] = useState<'dm' | 'global'>('dm');
   const [syncTargetId, setSyncTargetId] = useState('');
   const [syncLoading, setSyncLoading] = useState(false);
   const [syncMsg, setSyncMsg] = useState('');
   const [syncErr, setSyncErr] = useState('');
-  const [replyText, setReplyText] = useState('');
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [sendingReply, setSendingReply] = useState(false);
   const [sendReplyErr, setSendReplyErr] = useState('');
   const [aiReplyLoading, setAiReplyLoading] = useState(false);
   const [aiReplyError, setAiReplyError] = useState('');
+  const [quickTemplates, setQuickTemplates] = useState<QuickTemplate[]>([]);
+
+  useEffect(() => {
+    if (subModule !== 'unified-inbox') return;
+    let active = true;
+    void apiFetch('/api/ops/messaging/templates')
+      .then((r) => (r.ok ? r.json() : { templates: [] }))
+      .then((d) => {
+        if (active) setQuickTemplates(d.templates ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [subModule]);
 
   const filteredThreads = useMemo(() => {
     const q = threadSearch.trim().toLowerCase();
@@ -144,22 +227,133 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
   }, [threads, threadSearch, threadFilter]);
 
   const activeThread = filteredThreads.find((t) => t.id === activeThreadId) ?? filteredThreads[0] ?? threads[0];
+  const currentReplyText = activeThread ? replyDrafts[activeThread.id] ?? '' : '';
+  const setCurrentReplyText = (val: string) => {
+    if (!activeThread) return;
+    setReplyDrafts((prev) => ({ ...prev, [activeThread.id]: val }));
+  };
 
+  // Reset notes draft ONLY when switching threads (never overwrite unsaved edits on polling!)
   useEffect(() => {
     setNotesDraft(activeThread?.notes ?? '');
+    setNotesDirty(false);
     setCrmNotice('');
-  }, [activeThread?.id, activeThread?.notes]);
+    setCrmErr('');
+  }, [activeThread?.id]);
+
+  // Update notesDraft from server only when not dirty
+  useEffect(() => {
+    if (!notesDirty) {
+      setNotesDraft(activeThread?.notes ?? '');
+    }
+  }, [activeThread?.notes, notesDirty]);
 
   const effectiveSenderId = senderAccId || connectedAccounts[0]?.id || '';
   const effectiveNeuroAccId = neuroAccId || connectedAccounts[0]?.id || '';
   const allSyncSources = useMemo(
     () => [
-      ...connectedAccounts.map((a) => ({ id: a.id, kind: 'mtproto' as const, label: `${a.displayName} (${a.phone})` })),
-      ...botTokens.map((b) => ({ id: b.id, kind: 'bot' as const, label: `بوت ${b.botName} (${b.botUsername})` })),
+      ...connectedAccounts.map((a) => ({
+        id: a.id,
+        kind: 'mtproto' as const,
+        label: `${a.displayName} (${a.phone})`,
+      })),
+      ...botTokens.map((b) => ({
+        id: b.id,
+        kind: 'bot' as const,
+        label: `بوت ${b.botName} (${b.botUsername})`,
+      })),
     ],
     [connectedAccounts, botTokens]
   );
   const effectiveSyncId = syncTargetId || allSyncSources[0]?.id || '';
+
+  const dmComposerAudit = useMemo(
+    () => (spintaxTemplate.trim() ? auditFirstMessagePolicy(spintaxTemplate) : null),
+    [spintaxTemplate]
+  );
+  const dmSpintaxCount = useMemo(
+    () => (spintaxTemplate.trim() ? estimateSpintaxVariations(spintaxTemplate) : 0),
+    [spintaxTemplate]
+  );
+
+  const resolvedTargetIds = useMemo(() => {
+    if (recipientSource === 'staged') return stagedLeadIds ?? [];
+    if (recipientSource === 'dmFallback') return dmQueue.map((l) => l.id);
+    return leads.map((l) => l.id);
+  }, [recipientSource, stagedLeadIds, dmQueue, leads]);
+
+  const forwardInvalid = useForward && (!forwardChannel.trim() || !(Number(forwardMsgId) > 0));
+  const composerEmpty = !useForward && !spintaxTemplate.trim();
+
+  const buildCampaignPayload = (dryRun: boolean) => ({
+    kind: 'dm_outreach' as const,
+    spintaxTemplate,
+    forwardFromChannel: useForward ? forwardChannel.trim() : undefined,
+    forwardMsgId: useForward && forwardMsgId ? Number(forwardMsgId) : undefined,
+    forwardWithText: useForward ? forwardWithText : undefined,
+    leadIds: resolvedTargetIds,
+    selectedAccountIds: senderMode === 'single' && effectiveSenderId ? [effectiveSenderId] : undefined,
+    algorithm: 'weighted-health' as const,
+    bypassTrustGate,
+    dryRun,
+  });
+
+  const handleOpenPreview = async () => {
+    if (resolvedTargetIds.length === 0) {
+      setDmError('لا يوجد مستلمون ضمن المصدر المحدد.');
+      return;
+    }
+    if (forwardInvalid) {
+      setDmError('يرجى إدخال معرف القناة المصدر ورقم المنشور الصحيح.');
+      return;
+    }
+    setDmBusy(true);
+    setDmError('');
+    setDmStatus('');
+    try {
+      const res = await apiFetch('/api/campaigns/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildCampaignPayload(true)),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'تعذر تجهيز معاينة الحملة.');
+      setPreviewData(data);
+      setPreviewOpen(true);
+    } catch (err) {
+      setDmError(err instanceof Error ? err.message : 'فشل تجهيز المعاينة.');
+    } finally {
+      setDmBusy(false);
+    }
+  };
+
+  const handleConfirmLaunch = async () => {
+    setDmBusy(true);
+    setDmError('');
+    setDmStatus('');
+    try {
+      const res = await apiFetch('/api/campaigns/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildCampaignPayload(false)),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'تعذر إطلاق حملة DM.');
+      setPreviewOpen(false);
+      setPreviewData(null);
+      if (recipientSource === 'staged') onClearStagedLeads?.();
+      await onRefreshState();
+      setDmStatus(
+        `تم إطلاق حملة DM لـ ${data.willSendCount ?? resolvedTargetIds.length} عضو` +
+          (data.truncatedCount > 0 ? ` (تم اقتطاع ${data.truncatedCount} لحد 200 للحملة)` : '') +
+          (data.skippedBlacklisted > 0 ? ` · استبعاد ${data.skippedBlacklisted}` : '')
+      );
+    } catch (err) {
+      setDmError(err instanceof Error ? err.message : 'فشل إطلاق الحملة.');
+    } finally {
+      setDmBusy(false);
+    }
+  };
 
   const handleGenerateSpintax = async () => {
     if (!spintaxTopic.trim()) {
@@ -202,7 +396,14 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
       const res = await apiFetch('/api/inbox/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ accountId: effectiveSenderId, peerId: peer, text }),
+        body: JSON.stringify({
+          accountId: effectiveSenderId,
+          peerId: peer,
+          text,
+          forwardFromChannel: useForward ? forwardChannel.trim() : undefined,
+          forwardMsgId: useForward && forwardMsgId ? Number(forwardMsgId) : undefined,
+          forwardWithText: useForward ? forwardWithText : undefined,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'فشل الإرسال عبر تيليغرام.');
@@ -235,7 +436,10 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
       if (!res.ok) throw new Error(data.error || 'تعذر مزامنة المحادثات.');
       await onRefreshState();
       setSyncMsg(
-        `تمت مزامنة الرسائل من ${source.label}${data.autoRepliedCount ? ` (+${data.autoRepliedCount} رد آلي بـ Gemini)` : ''}.`
+        `تمت مزامنة الرسائل من ${source.label}` +
+          (data.autoRepliedByRuleCount ? ` (+${data.autoRepliedByRuleCount} رد بقواعد)` : '') +
+          (data.autoRepliedCount ? ` (+${data.autoRepliedCount} رد بـ Gemini)` : '') +
+          (data.optOutCount ? ` (${data.optOutCount} إلغاء اشتراك)` : '')
       );
     } catch (err) {
       setSyncErr(err instanceof Error ? err.message : 'فشلت المزامنة.');
@@ -260,7 +464,7 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'تعذر اقتراح الرد.');
-      if (data.suggestedReply) setReplyText(data.suggestedReply);
+      if (data.suggestedReply) setCurrentReplyText(data.suggestedReply);
     } catch (err) {
       setAiReplyError(err instanceof Error ? err.message : 'خطأ في الاتصال بالذكاء الاصطناعي.');
     } finally {
@@ -270,7 +474,7 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
 
   const handleSendThreadReply = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeThread || !replyText.trim()) return;
+    if (!activeThread || !currentReplyText.trim()) return;
     if (!activeThread.accountId || !activeThread.peerId) {
       setSendReplyErr('معرف الحساب أو الطرف المستقبل مفقود في هذه المحادثة.');
       return;
@@ -285,17 +489,29 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
           threadId: activeThread.id,
           accountId: activeThread.accountId,
           peerId: activeThread.peerId,
-          text: replyText.trim(),
+          text: currentReplyText.trim(),
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'تعذر إرسال الرد الفعلي.');
-      setReplyText('');
+      setCurrentReplyText('');
       await onRefreshState();
     } catch (err) {
       setSendReplyErr(err instanceof Error ? err.message : 'فشل الإرسال.');
     } finally {
       setSendingReply(false);
+    }
+  };
+
+  const handleSelectTemplate = (body: string) => {
+    if (subModule === 'unified-inbox' && activeThread) {
+      const resolved = resolveSpintax(body, { الاسم: activeThread.leadName }, 1);
+      setCurrentReplyText(resolved);
+      inboxTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (subModule === 'sequences') {
+      setSteps((prev) => prev.map((st, idx) => (idx === 0 ? { ...st, message: body } : st)));
+    } else {
+      setSpintaxTemplate(body);
     }
   };
 
@@ -305,7 +521,7 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-slate-900">الاستقطاب وصندوق الوارد الموحد</h1>
           <p className="text-sm text-slate-600 mt-0.5">
-            حملات Spintax وإعادة التوجيه، التعليق العصبي، تسلسل المتابعة من 3 خطوات، ومزامنة CRM والرد الآلي
+            حملات Spintax وإعادة التوجيه، التعليق العصبي، تسلسل المتابعة (حتى 5 خطوات)، ومزامنة CRM والرد الآلي
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-full sm:w-auto">
@@ -328,7 +544,7 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
         </div>
       </div>
 
-      {/* 7.1 DM Campaigns + Forward + Neurocommenting */}
+      {/* 8.1 DM Campaigns + Forward + Neurocommenting */}
       {subModule === 'dm-campaigns' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -377,29 +593,92 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
               </div>
               {aiSpintaxError && <div className="text-xs text-rose-700">{aiSpintaxError}</div>}
 
-              <div>
-                <label htmlFor="dm-sender-acc" className="block text-xs font-medium text-slate-700 mb-1">
-                  حساب الإرسال (MTProto)
-                </label>
-                <select
-                  id="dm-sender-acc"
-                  value={effectiveSenderId}
-                  onChange={(e) => setSenderAccId(e.target.value)}
-                  className="w-full min-h-[44px] px-3 rounded-lg border border-slate-300 text-sm bg-white"
-                >
-                  {connectedAccounts.length === 0 && <option value="">لا توجد جلسة متصلة</option>}
-                  {connectedAccounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.displayName} ({a.phone})
-                    </option>
-                  ))}
-                </select>
+              {/* Sender Mode & Account */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="dm-sender-mode" className="block text-xs font-medium text-slate-700 mb-1">
+                    نمط الإرسال
+                  </label>
+                  <select
+                    id="dm-sender-mode"
+                    value={senderMode}
+                    onChange={(e) => setSenderMode(e.target.value as 'single' | 'rotation')}
+                    className="w-full min-h-[42px] px-3 rounded-lg border border-slate-300 text-xs bg-white"
+                  >
+                    <option value="single">حساب محدد فقط</option>
+                    <option value="rotation">تدوير ذكي بين الحسابات المؤهلة</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="dm-sender-acc" className="block text-xs font-medium text-slate-700 mb-1">
+                    {senderMode === 'single' ? 'حساب الإرسال (MTProto)' : 'الحساب الافتراضي للإرسال الفردي'}
+                  </label>
+                  <select
+                    id="dm-sender-acc"
+                    value={effectiveSenderId}
+                    onChange={(e) => setSenderAccId(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-lg border border-slate-300 text-xs bg-white"
+                  >
+                    {connectedAccounts.length === 0 && <option value="">لا توجد جلسة متصلة</option>}
+                    {connectedAccounts.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.displayName} ({a.phone}) — DM: {a.dailyDmsUsed ?? 0}/{a.dailyDmsCap ?? 15}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Explicit Recipient Source Selection */}
+              <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs">
+                <div className="font-semibold text-slate-800">مصدر المستلمين للحملة الجماعية:</div>
+                <div className="flex flex-wrap gap-3">
+                  {stagedLeadIds && stagedLeadIds.length > 0 && (
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="recipient-source"
+                        checked={recipientSource === 'staged'}
+                        onChange={() => setRecipientSource('staged')}
+                        className="accent-sky-600"
+                      />
+                      <span>المحددون من المصفاة ({stagedLeadIds.length})</span>
+                    </label>
+                  )}
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="recipient-source"
+                      checked={recipientSource === 'dmFallback'}
+                      onChange={() => setRecipientSource('dmFallback')}
+                      className="accent-sky-600"
+                    />
+                    <span>طابور التحويل الخاص ({dmQueue.length})</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="recipient-source"
+                      checked={recipientSource === 'allLeads'}
+                      onChange={() => setRecipientSource('allLeads')}
+                      className="accent-sky-600"
+                    />
+                    <span>جميع الجمهور المسحوب ({leads.length})</span>
+                  </label>
+                </div>
               </div>
 
               <div>
-                <label htmlFor="spintax-editor" className="block text-xs font-medium text-slate-700 mb-1.5">
-                  نص القالب بصيغة Spintax
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label htmlFor="spintax-editor" className="block text-xs font-medium text-slate-700">
+                    نص القالب بصيغة Spintax
+                  </label>
+                  {spintaxTemplate.trim() && (
+                    <span className="text-[11px] text-slate-500 font-mono-tabular">
+                      ~{dmSpintaxCount} تركيبة فريدة
+                    </span>
+                  )}
+                </div>
                 <textarea
                   id="spintax-editor"
                   rows={3}
@@ -407,6 +686,28 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                   onChange={(e) => setSpintaxTemplate(e.target.value)}
                   className="w-full p-3 rounded-lg border border-slate-300 text-sm"
                 />
+                {dmComposerAudit && (
+                  <div
+                    className={`mt-2 p-2.5 rounded-lg border text-xs space-y-1 ${
+                      dmComposerAudit.passed
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                    }`}
+                  >
+                    <div className="font-semibold flex items-center gap-1.5">
+                      {dmComposerAudit.passed ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                      )}
+                      مدقق سياسة الرسالة الأولى: {dmComposerAudit.score}/100 ({dmComposerAudit.charCount} حرف ·{' '}
+                      {dmComposerAudit.lineCount} أسطر)
+                    </div>
+                    {dmComposerAudit.warnings.map((w) => (
+                      <div key={w}>• {w}</div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="border-t border-slate-200 pt-3 space-y-3">
@@ -418,40 +719,70 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                     className="w-4 h-4 accent-sky-600"
                   />
                   <Forward className="w-4 h-4 text-sky-600" />
-                  <span>إعادة توجيه منشور قناة بدلاً من إرسال نص (Forward from Channel)</span>
+                  <span>إعادة توجيه منشور قناة (Forward from Channel)</span>
                 </label>
 
                 {useForward && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <input
-                      type="text"
-                      aria-label="معرف القناة المصدر"
-                      placeholder="@source_channel"
-                      value={forwardChannel}
-                      onChange={(e) => setForwardChannel(e.target.value)}
-                      className="min-h-[42px] px-3 rounded-lg border border-slate-300 text-sm font-mono-tabular"
-                    />
-                    <input
-                      type="number"
-                      aria-label="رقم المنشور"
-                      min={1}
-                      placeholder="رقم المنشور (Message ID)"
-                      value={forwardMsgId}
-                      onChange={(e) => setForwardMsgId(e.target.value)}
-                      className="min-h-[42px] px-3 rounded-lg border border-slate-300 text-sm font-mono-tabular"
-                    />
+                  <div className="space-y-2.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <input
+                        type="text"
+                        aria-label="معرف القناة المصدر"
+                        placeholder="@source_channel"
+                        value={forwardChannel}
+                        onChange={(e) => setForwardChannel(e.target.value)}
+                        className="min-h-[42px] px-3 rounded-lg border border-slate-300 text-sm font-mono-tabular"
+                      />
+                      <input
+                        type="number"
+                        aria-label="رقم المنشور"
+                        min={1}
+                        placeholder="رقم المنشور (Message ID)"
+                        value={forwardMsgId}
+                        onChange={(e) => setForwardMsgId(e.target.value)}
+                        className="min-h-[42px] px-3 rounded-lg border border-slate-300 text-sm font-mono-tabular"
+                      />
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={forwardWithText}
+                        onChange={(e) => setForwardWithText(e.target.checked)}
+                        className="w-4 h-4 accent-sky-600"
+                      />
+                      <span>إرسال نص Spintax المصاحب كرسالة تالية بعد إعادة التوجيه</span>
+                    </label>
+                    {forwardInvalid && (
+                      <div className="text-xs text-rose-700">
+                        أدخل معرف القناة المصدر ورقماً موجباً للمنشور لتفعيل الإطلاق.
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
 
               {!useForward && dmQueue[0] && (
                 <div className="p-3.5 rounded-lg bg-slate-50 space-y-1.5">
-                  <div className="text-xs font-semibold text-slate-700">معاينة للعضو التالي ({dmQueue[0].displayName}):</div>
+                  <div className="text-xs font-semibold text-slate-700">
+                    معاينة للعضو التالي ({dmQueue[0].displayName}):
+                  </div>
                   <div className="text-sm text-slate-900">
                     {resolveSpintax(spintaxTemplate, { الاسم: dmQueue[0].displayName }, 1)}
                   </div>
                 </div>
               )}
+
+              <label className="flex items-center gap-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bypassTrustGate}
+                  onChange={(e) => setBypassTrustGate(e.target.checked)}
+                  className="w-4 h-4 accent-amber-600"
+                />
+                <span>
+                  تجاوز عتبة الثقة الأدنى (65%) للحسابات — <strong>تحذير:</strong> مخصص للمدير/المشرف ويرفع خطر التقييد
+                </span>
+              </label>
 
               <div className="flex flex-wrap items-center gap-3">
                 <button
@@ -459,47 +790,68 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                   disabled={
                     dmBusy ||
                     connectedAccounts.length === 0 ||
-                    (!(stagedLeadIds && stagedLeadIds.length > 0) && dmQueue.length === 0 && leads.length === 0)
+                    resolvedTargetIds.length === 0 ||
+                    forwardInvalid ||
+                    composerEmpty
                   }
-                  onClick={async () => {
-                    const targetIds =
-                      stagedLeadIds && stagedLeadIds.length > 0
-                        ? stagedLeadIds
-                        : (dmQueue.length > 0 ? dmQueue : leads).map((l) => l.id);
-                    setDmBusy(true);
-                    setDmError('');
-                    setDmStatus('');
-                    try {
-                      const res = await apiFetch('/api/campaigns/start', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                          kind: 'dm_outreach',
-                          spintaxTemplate,
-                          forwardFromChannel: useForward ? forwardChannel.trim() : undefined,
-                          forwardMsgId: useForward && forwardMsgId ? Number(forwardMsgId) : undefined,
-                          leadIds: targetIds,
-                          algorithm: 'weighted-health',
-                          bypassTrustGate: true,
-                        }),
-                      });
-                      const data = await res.json();
-                      if (!res.ok) throw new Error(data.error || 'تعذر إطلاق حملة DM.');
-                      onClearStagedLeads?.();
-                      await onRefreshState();
-                      setDmStatus(`تم إطلاق حملة DM المجدولة لـ ${targetIds.length} عضو عبر محرك التدوير.`);
-                    } catch (err) {
-                      setDmError(err instanceof Error ? err.message : 'فشل إطلاق الحملة.');
-                    } finally {
-                      setDmBusy(false);
-                    }
-                  }}
+                  onClick={handleOpenPreview}
                   className="min-h-[44px] px-5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
                 >
                   <Rocket className="w-4 h-4" />
-                  <span>إطلاق حملة DM جماعية مجدولة</span>
+                  <span>معاينة وإطلاق حملة DM جماعية ({resolvedTargetIds.length})</span>
                 </button>
               </div>
+
+              {previewOpen && previewData && (
+                <div className="p-4 rounded-xl bg-slate-900 text-white space-y-3 text-xs">
+                  <div className="font-bold text-sm">تأكيد إطلاق حملة DM الجماعية (Dry-Run)</div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono-tabular">
+                    <div className="p-2 rounded bg-slate-800">
+                      <div className="text-slate-400">سيرسل فعلياً</div>
+                      <div className="text-base font-bold text-sky-400">{previewData.willSendCount}</div>
+                    </div>
+                    <div className="p-2 rounded bg-slate-800">
+                      <div className="text-slate-400">مستبعد/محظور</div>
+                      <div className="text-base font-bold text-amber-400">{previewData.skippedBlacklisted}</div>
+                    </div>
+                    <div className="p-2 rounded bg-slate-800">
+                      <div className="text-slate-400">الحسابات المؤهلة</div>
+                      <div className="text-base font-bold text-emerald-400">{previewData.eligibleWorkersCount}</div>
+                    </div>
+                    <div className="p-2 rounded bg-slate-800">
+                      <div className="text-slate-400">المدة المقدرة</div>
+                      <div className="text-base font-bold">{previewData.estimatedMinutes} دقيقة</div>
+                    </div>
+                  </div>
+                  {previewData.truncatedCount > 0 && (
+                    <div className="p-2 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200">
+                      تنبيه: سيتم اقتطاع <strong>{previewData.truncatedCount}</strong> مستلم لأن الحد الأقصى للحملة الواحدة هو 200 هدف.
+                    </div>
+                  )}
+                  {previewData.killSwitchActive && (
+                    <div className="p-2 rounded bg-rose-500/20 border border-rose-400/50 text-rose-200">
+                      نظام الإيقاف الطارئ (Kill-Switch) مفعّل حالياً — عطّله من لوحة التحكم قبل الإطلاق.
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={dmBusy || previewData.willSendCount === 0 || Boolean(previewData.killSwitchActive)}
+                      onClick={handleConfirmLaunch}
+                      className="min-h-[38px] px-4 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-bold"
+                    >
+                      {dmBusy ? 'جاري الإطلاق...' : 'تأكيد وبدء الإرسال'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewOpen(false)}
+                      className="min-h-[38px] px-4 rounded-lg bg-slate-700 hover:bg-slate-600 text-white"
+                    >
+                      إلغاء
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {dmStatus && <div className="text-xs text-emerald-700 font-medium">{dmStatus}</div>}
               {dmError && <div className="text-xs text-rose-700 font-medium">{dmError}</div>}
@@ -638,13 +990,13 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
         </div>
       )}
 
-      {/* 7.2 Persisted Multi-Step Follow-up Sequences + Gemini Auto-Responder */}
+      {/* 8.2 Persisted Multi-Step Follow-up Sequences (up to 5 steps) + Gemini Auto-Responder */}
       {subModule === 'sequences' && (
-        <div className="space-y-4 max-w-3xl">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
           <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
             <div className="flex items-center gap-2 text-base font-semibold text-slate-900">
               <Clock className="w-5 h-5 text-sky-600" />
-              <span>تسلسل المتابعة التلقائية (3 خطوات — محفوظ في SQLite)</span>
+              <span>تسلسل المتابعة التلقائية (حتى 5 خطوات — محفوظ في قاعدة البيانات)</span>
             </div>
 
             <label className="flex items-center gap-2 min-h-[44px] text-sm text-slate-800 cursor-pointer">
@@ -657,44 +1009,116 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
               <span>تفعيل متابعة المستلمين الذين لم يردوا وفق الخطوات المجدولة</span>
             </label>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-3 rounded-lg bg-sky-50/60 border border-sky-200 text-xs">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={stopOnReply}
+                  onChange={(e) => setStopOnReply(e.target.checked)}
+                  className="accent-sky-600"
+                />
+                <span>إيقاف التسلسل فور ردّ العميل</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={stopOnOptOut}
+                  onChange={(e) => setStopOnOptOut(e.target.checked)}
+                  className="accent-sky-600"
+                />
+                <span>إيقاف تلقائي عند كلمات إلغاء الاشتراك</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={stopOnCrmClosed}
+                  onChange={(e) => setStopOnCrmClosed(e.target.checked)}
+                  className="accent-sky-600"
+                />
+                <span>إيقاف عند إغلاق الصفقة (فوز/خسارة/منجز)</span>
+              </label>
+              <label className="flex items-center gap-2">
+                <span>سقف يومي/حساب للمتابعة:</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={perAccountDailyCap}
+                  onChange={(e) => setPerAccountDailyCap(Math.max(1, Number(e.target.value) || 15))}
+                  className="w-16 h-8 px-2 border border-slate-300 rounded bg-white font-mono-tabular"
+                />
+              </label>
+            </div>
+
             <div className="space-y-3">
-              {steps.map((st, idx) => (
-                <div key={idx} className="grid grid-cols-1 sm:grid-cols-4 gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200">
-                  <div>
-                    <label htmlFor={`step-delay-${idx}`} className="block text-xs font-medium text-slate-700 mb-1">
-                      الخطوة {idx + 1} (ساعات الانتظار)
-                    </label>
-                    <input
-                      id={`step-delay-${idx}`}
-                      type="number"
-                      min={1}
-                      max={360}
-                      value={st.delayHours}
-                      onChange={(e) => {
-                        const val = Number(e.target.value) || 24;
-                        setSteps((prev) => prev.map((item, i) => (i === idx ? { ...item, delayHours: val } : item)));
-                      }}
-                      className="w-full min-h-[40px] px-3 rounded-lg border border-slate-300 text-sm font-mono-tabular bg-white"
-                    />
+              {steps.map((st, idx) => {
+                const stepAudit = st.message.trim() ? auditFirstMessagePolicy(st.message) : null;
+                const stepPreview = st.message.trim()
+                  ? resolveSpintax(st.message, { الاسم: 'سارة' }, idx + 1)
+                  : '';
+                return (
+                  <div
+                    key={idx}
+                    className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2"
+                  >
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                      <div>
+                        <label
+                          htmlFor={`step-delay-${idx}`}
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          الخطوة {idx + 1} (ساعات الانتظار)
+                        </label>
+                        <input
+                          id={`step-delay-${idx}`}
+                          type="number"
+                          min={1}
+                          max={360}
+                          value={st.delayHours}
+                          onChange={(e) => {
+                            const val = Number(e.target.value) || 24;
+                            setSteps((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, delayHours: val } : item))
+                            );
+                          }}
+                          className="w-full min-h-[40px] px-3 rounded-lg border border-slate-300 text-sm font-mono-tabular bg-white"
+                        />
+                      </div>
+                      <div className="sm:col-span-3">
+                        <label
+                          htmlFor={`step-msg-${idx}`}
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          نص رسالة المتابعة {idx + 1}
+                        </label>
+                        <input
+                          id={`step-msg-${idx}`}
+                          type="text"
+                          placeholder={idx === 0 ? 'تذكير أول لطيف...' : `رسالة المتابعة ${idx + 1} (اختياري)`}
+                          value={st.message}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setSteps((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, message: val } : item))
+                            );
+                          }}
+                          className="w-full min-h-[40px] px-3 rounded-lg border border-slate-300 text-sm bg-white"
+                        />
+                      </div>
+                    </div>
+                    {stepPreview && stepPreview !== st.message.trim() && (
+                      <div className="text-[11px] text-slate-600">
+                        <strong>معاينة Spintax:</strong> {stepPreview}
+                      </div>
+                    )}
+                    {stepAudit && !stepAudit.passed && (
+                      <div className="text-[11px] text-amber-800">
+                        تحذير سلامة ({stepAudit.score}/100): {stepAudit.warnings.join(' · ')}
+                      </div>
+                    )}
                   </div>
-                  <div className="sm:col-span-3">
-                    <label htmlFor={`step-msg-${idx}`} className="block text-xs font-medium text-slate-700 mb-1">
-                      نص رسالة المتابعة {idx + 1}
-                    </label>
-                    <input
-                      id={`step-msg-${idx}`}
-                      type="text"
-                      placeholder={idx === 0 ? 'تذكير أول لطيف...' : `رسالة المتابعة ${idx + 1} (اختياري)`}
-                      value={st.message}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setSteps((prev) => prev.map((item, i) => (i === idx ? { ...item, message: val } : item)));
-                      }}
-                      className="w-full min-h-[40px] px-3 rounded-lg border border-slate-300 text-sm bg-white"
-                    />
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
@@ -715,12 +1139,16 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                         delayHours: activeSteps[0]?.delayHours || 24,
                         message: activeSteps[0]?.message || '',
                         steps: activeSteps,
+                        stopOnReply,
+                        stopOnOptOut,
+                        stopOnCrmClosed,
+                        perAccountDailyCap,
                       }),
                     });
                     const data = await res.json();
                     if (!res.ok) throw new Error(data.error || 'تعذر الحفظ.');
                     await onRefreshState();
-                    setSeqSaved(`تم حفظ ${activeSteps.length} خطوة متابعة في قاعدة البيانات.`);
+                    setSeqSaved(`تم حفظ ${activeSteps.length} خطوة متابعة مع حراس الحماية.`);
                   } catch (err) {
                     setSeqError(err instanceof Error ? err.message : 'فشل الحفظ.');
                   } finally {
@@ -729,7 +1157,7 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                 }}
                 className="min-h-[44px] px-5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold"
               >
-                {seqSaving ? 'جاري الحفظ...' : 'حفظ التسلسل في SQLite'}
+                {seqSaving ? 'جاري الحفظ...' : 'حفظ التسلسل'}
               </button>
               {seqSaved && <span className="text-xs text-emerald-700 font-medium">{seqSaved}</span>}
               {seqError && <span className="text-xs text-rose-700 font-medium">{seqError}</span>}
@@ -749,8 +1177,32 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                 onChange={(e) => setArEnabled(e.target.checked)}
                 className="w-4 h-4 accent-sky-600"
               />
-              <span>إرسال رد تلقائي ذكي للرسائل الواردة غير المقروءة عند مزامنة صندوق الوارد</span>
+              <span>إرسال رد تلقائي ذكي للرسائل الواردة المؤهلة (بعد التحقق من قواعد الاستبعاد وإلغاء الاشتراك)</span>
             </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <label className="flex flex-col gap-1">
+                <span className="font-medium text-slate-700">أقصى عدد ردود آلية لكل محادثة</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={arMaxReplies}
+                  onChange={(e) => setArMaxReplies(Math.max(1, Number(e.target.value) || 2))}
+                  className="min-h-[38px] px-3 rounded-lg border border-slate-300 font-mono-tabular"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="font-medium text-slate-700">فترة التهدئة بين الردود الآلية (دقيقة)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={1440}
+                  value={arCooldownMin}
+                  onChange={(e) => setArCooldownMin(Math.max(0, Number(e.target.value) || 0))}
+                  className="min-h-[38px] px-3 rounded-lg border border-slate-300 font-mono-tabular"
+                />
+              </label>
+            </div>
             <div>
               <label htmlFor="ar-prompt" className="block text-xs font-medium text-slate-700 mb-1">
                 توجيهات وسياق الرد للذكاء الاصطناعي
@@ -775,12 +1227,17 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                     const res = await apiFetch('/api/settings/auto-responder', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ enabled: arEnabled, promptContext: arContext }),
+                      body: JSON.stringify({
+                        enabled: arEnabled,
+                        promptContext: arContext,
+                        maxRepliesPerThread: arMaxReplies,
+                        cooldownMinutes: arCooldownMin,
+                      }),
                     });
                     const data = await res.json();
                     if (!res.ok) throw new Error(data.error || 'تعذر حفظ إعدادات الرد الآلي.');
                     await onRefreshState();
-                    setArMsg('تم حفظ إعدادات الرد الآلي الذكي في SQLite.');
+                    setArMsg('تم حفظ إعدادات الرد الآلي الذكي وضوابط التكرار.');
                   } catch (err) {
                     setArErr(err instanceof Error ? err.message : 'فشل الحفظ.');
                   } finally {
@@ -798,9 +1255,9 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
         </div>
       )}
 
-      {/* 7.3 Real Unified Inbox + Search + Notes + Read Receipt + Blacklist */}
+      {/* 13.1 Real Unified Inbox + Search + Notes + Read Receipt + Blacklist Scope */}
       {subModule === 'unified-inbox' && (
-        <div className="space-y-4">
+        <div ref={inboxTopRef} className="space-y-4">
           <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
               <select
@@ -890,9 +1347,24 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-sm text-slate-900">{t.leadName}</span>
+                          <span className="font-semibold text-sm text-slate-900 flex items-center gap-1.5 min-w-0">
+                            <span className="truncate">{t.leadName}</span>
+                            {t.hasMedia && (
+                              <span
+                                title={t.lastMediaType || 'مرفق وسائط'}
+                                className="text-slate-400 shrink-0"
+                              >
+                                <Paperclip className="w-3 h-3" />
+                              </span>
+                            )}
+                            {t.followUpPaused && (
+                              <span className="text-[10px] px-1 rounded bg-amber-100 text-amber-800 shrink-0">
+                                متابعة متوقفة
+                              </span>
+                            )}
+                          </span>
                           {t.unreadCount > 0 && (
-                            <span className="text-[11px] font-bold text-sky-700 font-mono-tabular">
+                            <span className="text-[11px] font-bold text-sky-700 font-mono-tabular shrink-0">
                               {t.unreadCount} جديد
                             </span>
                           )}
@@ -910,7 +1382,7 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
               )}
             </div>
 
-            {/* Active Conversation + CRM Notes + Blacklist */}
+            {/* Active Conversation + CRM Notes + FollowUp Pause + Blacklist Scope */}
             <div className="lg:col-span-2 flex flex-col justify-between">
               {activeThread ? (
                 <>
@@ -934,13 +1406,21 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                           aria-label="حالة المحادثة"
                           value={activeThread.status}
                           onChange={async (e) => {
+                            setCrmErr('');
+                            setCrmNotice('');
                             const nextStatus = e.target.value as InboxThread['status'];
                             const res = await apiFetch(`/api/inbox/threads/${activeThread.id}`, {
                               method: 'PATCH',
                               headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ status: nextStatus }),
                             });
-                            if (res.ok) await onRefreshState();
+                            if (!res.ok) {
+                              const d = await res.json().catch(() => ({}));
+                              setCrmErr(d.error || 'تعذر تحديث حالة المحادثة.');
+                              return;
+                            }
+                            await onRefreshState();
+                            setCrmNotice('تم تحديث حالة المحادثة.');
                           }}
                           className="min-h-[38px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-800"
                         >
@@ -948,6 +1428,48 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                           <option value="replied">تم الرد</option>
                           <option value="converted">عميل محوّل</option>
                         </select>
+
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setCrmErr('');
+                            setCrmNotice('');
+                            const nextPaused = !Boolean(activeThread.followUpPaused);
+                            const res = await apiFetch(`/api/inbox/threads/${activeThread.id}/followup-paused`, {
+                              method: 'PATCH',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ paused: nextPaused }),
+                            });
+                            if (!res.ok) {
+                              const d = await res.json().catch(() => ({}));
+                              setCrmErr(d.error || 'تعذر تغيير حالة المتابعة.');
+                              return;
+                            }
+                            await onRefreshState();
+                            setCrmNotice(
+                              nextPaused
+                                ? 'تم إيقاف المتابعة التلقائية لهذه المحادثة.'
+                                : 'تم استئناف المتابعة التلقائية لهذه المحادثة.'
+                            );
+                          }}
+                          className={`min-h-[38px] px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 ${
+                            activeThread.followUpPaused
+                              ? 'border-amber-300 bg-amber-50 text-amber-800'
+                              : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {activeThread.followUpPaused ? (
+                            <>
+                              <PlayCircle className="w-3.5 h-3.5" />
+                              <span>استئناف المتابعة</span>
+                            </>
+                          ) : (
+                            <>
+                              <PauseCircle className="w-3.5 h-3.5" />
+                              <span>إيقاف المتابعة</span>
+                            </>
+                          )}
+                        </button>
 
                         <button
                           type="button"
@@ -959,34 +1481,53 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                           <span>{aiReplyLoading ? 'جاري الاقتراح...' : 'اقتراح رد بـ Gemini'}</span>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const targetVal = activeThread.leadUsername || activeThread.peerId || activeThread.leadName;
-                            const ruleType = activeThread.leadUsername
-                              ? 'username'
-                              : activeThread.peerId
-                              ? 'userId'
-                              : 'keyword';
-                            const res = await apiFetch('/api/blacklist', {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({
-                                type: ruleType,
-                                value: targetVal,
-                                reason: 'حظر مباشر من صندوق الوارد',
-                              }),
-                            });
-                            if (res.ok) {
+                        <div className="flex items-center rounded-lg border border-rose-200 overflow-hidden">
+                          <select
+                            aria-label="نطاق الحظر"
+                            value={blacklistScope}
+                            onChange={(e) => setBlacklistScope(e.target.value as 'dm' | 'global')}
+                            className="h-[36px] px-1.5 text-[11px] bg-rose-50/60 text-rose-800 border-e border-rose-200"
+                          >
+                            <option value="dm">حظر DM</option>
+                            <option value="global">حظر شامل</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setCrmErr('');
+                              setCrmNotice('');
+                              const targetVal = activeThread.leadUsername || activeThread.peerId || activeThread.leadName;
+                              const ruleType = activeThread.leadUsername
+                                ? 'username'
+                                : activeThread.peerId
+                                ? 'userId'
+                                : 'keyword';
+                              const res = await apiFetch('/api/blacklist', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                  type: ruleType,
+                                  value: targetVal,
+                                  scope: blacklistScope,
+                                  reason: 'حظر مباشر من صندوق الوارد',
+                                }),
+                              });
+                              if (!res.ok) {
+                                const d = await res.json().catch(() => ({}));
+                                setCrmErr(d.error || 'تعذر إضافة المستلم إلى القائمة السوداء.');
+                                return;
+                              }
                               await onRefreshState();
-                              setCrmNotice(`أُضيف ${targetVal} إلى القائمة السوداء.`);
-                            }
-                          }}
-                          className="min-h-[38px] px-3 py-1.5 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 text-xs font-medium flex items-center gap-1.5"
-                        >
-                          <ShieldBan className="w-3.5 h-3.5" />
-                          <span>حظر</span>
-                        </button>
+                              setCrmNotice(
+                                `أُضيف ${targetVal} إلى القائمة السوداء (${blacklistScope === 'dm' ? 'DM فقط' : 'شامل'}).`
+                              );
+                            }}
+                            className="h-[36px] px-2.5 text-rose-700 hover:bg-rose-50 text-xs font-medium flex items-center gap-1"
+                          >
+                            <ShieldBan className="w-3.5 h-3.5" />
+                            <span>حظر</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
 
@@ -997,7 +1538,10 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                         aria-label="ملاحظات CRM للعميل"
                         placeholder="ملاحظات CRM الخاصة بهذه المحادثة..."
                         value={notesDraft}
-                        onChange={(e) => setNotesDraft(e.target.value)}
+                        onChange={(e) => {
+                          setNotesDraft(e.target.value);
+                          setNotesDirty(true);
+                        }}
                         className="flex-1 min-w-[180px] min-h-[36px] px-3 rounded-lg border border-slate-300 text-xs"
                       />
                       <button
@@ -1005,16 +1549,22 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                         disabled={notesSaving}
                         onClick={async () => {
                           setNotesSaving(true);
+                          setCrmErr('');
+                          setCrmNotice('');
                           try {
                             const res = await apiFetch(`/api/inbox/threads/${activeThread.id}/notes`, {
                               method: 'PATCH',
                               headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ notes: notesDraft }),
                             });
-                            if (res.ok) {
-                              await onRefreshState();
-                              setCrmNotice('تم حفظ الملاحظة.');
+                            if (!res.ok) {
+                              const d = await res.json().catch(() => ({}));
+                              setCrmErr(d.error || 'تعذر حفظ الملاحظة.');
+                              return;
                             }
+                            setNotesDirty(false);
+                            await onRefreshState();
+                            setCrmNotice('تم حفظ الملاحظة.');
                           } finally {
                             setNotesSaving(false);
                           }
@@ -1023,7 +1573,9 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                       >
                         {notesSaving ? 'حفظ...' : 'حفظ الملاحظة'}
                       </button>
+                      {notesDirty && <span className="text-[11px] text-amber-700">تعديلات غير محفوظة</span>}
                       {crmNotice && <span className="text-[11px] text-emerald-700 font-medium">{crmNotice}</span>}
+                      {crmErr && <span className="text-[11px] text-rose-700 font-medium">{crmErr}</span>}
                     </div>
                   </div>
 
@@ -1052,6 +1604,31 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                   <form onSubmit={handleSendThreadReply} className="p-3 border-t border-slate-200 space-y-2 bg-white">
                     {aiReplyError && <div className="text-xs text-rose-700">{aiReplyError}</div>}
                     {sendReplyErr && <div className="text-xs text-rose-700">{sendReplyErr}</div>}
+                    {quickTemplates.length > 0 && (
+                      <div className="flex items-center gap-2">
+                        <select
+                          aria-label="إدراج رد سريع"
+                          defaultValue=""
+                          onChange={(e) => {
+                            const found = quickTemplates.find((tpl) => tpl.id === e.target.value);
+                            if (found) {
+                              setCurrentReplyText(
+                                resolveSpintax(found.body, { الاسم: activeThread.leadName }, 1)
+                              );
+                            }
+                            e.target.value = '';
+                          }}
+                          className="h-8 px-2 rounded-lg border border-slate-200 bg-slate-50 text-[11px] text-slate-700 max-w-xs"
+                        >
+                          <option value="">إدراج قالب / رد سريع...</option>
+                          {quickTemplates.map((tpl) => (
+                            <option key={tpl.id} value={tpl.id}>
+                              {tpl.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                     <div className="flex items-center gap-2">
                       <label htmlFor="inbox-reply-input" className="sr-only">
                         اكتب ردك هنا
@@ -1059,14 +1636,14 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                       <input
                         id="inbox-reply-input"
                         type="text"
-                        value={replyText}
-                        onChange={(e) => setReplyText(e.target.value)}
+                        value={currentReplyText}
+                        onChange={(e) => setCurrentReplyText(e.target.value)}
                         placeholder="اكتب ردك لإرساله فعلياً عبر تيليغرام..."
                         className="flex-1 min-h-[44px] px-3 rounded-lg border border-slate-300 text-sm"
                       />
                       <button
                         type="submit"
-                        disabled={sendingReply || !replyText.trim()}
+                        disabled={sendingReply || !currentReplyText.trim()}
                         className="min-h-[44px] px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
                       >
                         <Send className="w-4 h-4" />
@@ -1076,16 +1653,31 @@ export const OutreachInboxView: React.FC<OutreachInboxViewProps> = ({
                   </form>
                 </>
               ) : (
-                <div className="p-8 text-center text-sm text-slate-500">اختر محادثة أو قم بالمزامنة لعرض الرسائل.</div>
+                <div className="p-8 text-center text-sm text-slate-500">
+                  اختر محادثة أو قم بالمزامنة لعرض الرسائل.
+                </div>
               )}
             </div>
           </div>
         </div>
       )}
+
       {subModule === 'unified-inbox' && (
-        <InboxCrmPipelinePanel threads={threads} accounts={accounts} onRefreshState={onRefreshState} />
+        <InboxCrmPipelinePanel
+          threads={threads}
+          accounts={accounts}
+          onRefreshState={onRefreshState}
+          onSelectThread={(threadId) => {
+            setActiveThreadId(threadId);
+            inboxTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }}
+        />
       )}
-      <OutreachCrmExtensionsPanel />
+
+      <OutreachCrmExtensionsPanel
+        activeSection={subModule === 'unified-inbox' ? 'inbox' : 'messaging'}
+        onUseTemplate={handleSelectTemplate}
+      />
     </div>
   );
 };

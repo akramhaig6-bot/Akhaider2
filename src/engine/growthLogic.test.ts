@@ -4,12 +4,17 @@ import {
   buildGrowthAlerts,
   computeRampUpDailyCap,
   computeRetentionMetrics,
+  computeSpeedAdjustedDelayMs,
+  DEFAULT_ROTATION_EXCLUSION_RULES,
   detectSilentGhostAdd,
   estimateInviteCampaignEta,
   evaluateAccountEligibilityForInvite,
   evaluateJoinRequestFilters,
   evaluateMinorGuardAndConsent,
+  evaluateRotationExclusions,
+  isRetryableInviteError,
   parseTelegramInviteError,
+  selectSafeRotationDestination,
 } from './growthLogic';
 
 test('computeRampUpDailyCap follows progressive ramp schedule and health scaling', () => {
@@ -22,7 +27,8 @@ test('computeRampUpDailyCap follows progressive ramp schedule and health scaling
   assert.equal(computeRampUpDailyCap({ dayIndex: 12 }), 35);
   assert.equal(computeRampUpDailyCap({ dayIndex: 6, healthScore: 50, scaleByHealth: true }), 17);
   assert.equal(computeRampUpDailyCap({ dayIndex: 6, healthScore: 30, scaleByHealth: true }), 8);
-  assert.ok(computeRampUpDailyCap({ dayIndex: 6, isPremium: true }) > 35);
+  assert.equal(computeRampUpDailyCap({ dayIndex: 6, isPremium: true }), 35);
+  assert.ok(computeRampUpDailyCap({ dayIndex: 3, isPremium: true }) >= 10);
 });
 
 test('parseTelegramInviteError extracts exact FloodWait seconds and distinct error codes', () => {
@@ -190,3 +196,54 @@ test('buildGrowthAlerts emits alerts for PeerFlood, ghost adds, and expired link
   assert.ok(alerts.some((a) => a.code === 'peer_flood' && a.severity === 'danger'));
   assert.ok(alerts.some((a) => a.code === 'ghost_add'));
 });
+
+test('computeSpeedAdjustedDelayMs shortens delay for higher speed and clamps safely', () => {
+  assert.equal(computeSpeedAdjustedDelayMs(60000, 1), 60000);
+  assert.equal(computeSpeedAdjustedDelayMs(60000, 2), 30000);
+  assert.equal(computeSpeedAdjustedDelayMs(60000, 0.5), 120000);
+  assert.equal(computeSpeedAdjustedDelayMs(10000, 4, 8000), 8000);
+});
+
+test('isRetryableInviteError distinguishes permanent vs transient errors', () => {
+  assert.equal(isRetryableInviteError('UserPrivacyRestrictedError'), false);
+  assert.equal(isRetryableInviteError('UserBannedInChannelError'), false);
+  assert.equal(isRetryableInviteError('PhoneNotOccupiedError'), false);
+  assert.equal(isRetryableInviteError('FloodWaitError'), true);
+  assert.equal(isRetryableInviteError('SoftFailError'), true);
+  assert.equal(isRetryableInviteError(''), true);
+});
+
+test('selectSafeRotationDestination prevents cycles and respects capacity/daily limits', () => {
+  const d1 = { id: 'd1', handle: '@g1', can_add_members: 1, member_count: 960, capacity: 1000, auto_rotate_threshold_pct: 95, rotate_target_id: 'd2' };
+  const d2 = { id: 'd2', handle: '@g2', can_add_members: 1, member_count: 100, capacity: 1000, auto_rotate_threshold_pct: 95, rotate_target_id: 'd1', daily_add_limit: 50 };
+  const picked = selectSafeRotationDestination(d1, [d1, d2], new Set(), { d2: 10 });
+  assert.equal(picked.next?.id, 'd2');
+  assert.equal(picked.cycleDetected, false);
+
+  const fullCycle = selectSafeRotationDestination(d1, [d1, { ...d2, daily_add_limit: 10 }], new Set(), { d2: 10 });
+  assert.equal(fullCycle.next, null);
+  assert.equal(fullCycle.cycleDetected, true);
+});
+
+test('computeRetentionMetrics treats null retention as pending instead of falsely retained', () => {
+  const out = computeRetentionMetrics([
+    { sourceList: 'fresh', status: 'added', createdAtIso: '2026-12-23T10:00:00Z', retainedDay1: null, retainedDay7: null },
+  ]);
+  assert.equal(out.overallD1Pct, null);
+  assert.equal(out.overallD7Pct, null);
+  assert.equal(out.overallPendingD1, 1);
+  assert.equal(out.overallPendingD7, 1);
+});
+
+test('evaluateRotationExclusions excludes accounts during active duty rest window', () => {
+  const nowMs = Date.parse('2026-12-23T12:00:00Z');
+  const activeRest = new Date(nowMs + 25 * 60000).toISOString();
+  const res = evaluateRotationExclusions(
+    { state: 'Active', healthScore: 95, proxyId: 'p1', dailyAddsUsed: 0, effectiveDailyCap: 15, ageDays: 60, dutyRestUntil: activeRest },
+    DEFAULT_ROTATION_EXCLUSION_RULES,
+    { nowMs }
+  );
+  assert.equal(res.excluded, true);
+  assert.ok(res.reasonsAr.some((r) => r.includes('راحة')));
+});
+

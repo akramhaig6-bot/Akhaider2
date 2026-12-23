@@ -163,6 +163,8 @@ export function runGrowthMigrations(db: DatabaseSync): void {
     `ALTER TABLE growth_account_meta ADD COLUMN excluded_reason TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE growth_account_meta ADD COLUMN last_switch_at TEXT`,
     `ALTER TABLE growth_account_meta ADD COLUMN duty_rest_until TEXT`,
+    `ALTER TABLE invite_links ADD COLUMN destination_handle TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE growth_settings ADD COLUMN last_daily_reset_key TEXT NOT NULL DEFAULT ''`,
   ];
   for (const sql of alterCols) safeExec(sql);
 }

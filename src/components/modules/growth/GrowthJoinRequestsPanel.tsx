@@ -32,90 +32,202 @@ export const GrowthJoinRequestsPanel: React.FC<{ botTokens: BotTokenSummary[] }>
   const [delayMin, setDelayMin] = useState(5);
   const [delayMax, setDelayMax] = useState(15);
 
+  const [destinations, setDestinations] = useState<Array<{ id: string; title: string; handle: string }>>([]);
+  const [selectedDestId, setSelectedDestId] = useState('');
+  const [executeLive, setExecuteLive] = useState(false);
+
   const [testBotId, setTestBotId] = useState('');
   const [testChatId, setTestChatId] = useState('');
   const [liveUserId, setLiveUserId] = useState('');
   const [notice, setNotice] = useState('');
+  const [errMsg, setErrMsg] = useState('');
 
   const activeBotId = testBotId || botTokens[0]?.id || '';
 
   const load = async () => {
-    const r = await apiFetch('/api/ops/growth/join-requests');
-    if (r.ok) setRequests((await r.json()).requests ?? []);
+    setErrMsg('');
+    try {
+      const [r, dr, rr] = await Promise.all([
+        apiFetch('/api/ops/growth/join-requests'),
+        apiFetch('/api/growth-hub/destinations'),
+        apiFetch('/api/growth-hub/join-requests/rules'),
+      ]);
+      if (r.ok) setRequests((await r.json()).requests ?? []);
+      else setErrMsg('تعذر تحميل قائمة طلبات الانضمام.');
+      if (dr.ok) setDestinations((await dr.json()).destinations ?? []);
+      if (rr.ok) {
+        const rules = ((await rr.json()).rules ?? []) as Array<Record<string, unknown>>;
+        const matched = selectedDestId ? rules.find((x) => String(x.destination_id) === selectedDestId) : null;
+        if (matched) {
+          setMode((String(matched.review_mode || 'rules') as typeof mode));
+          setRequireAvatar(Boolean(matched.require_avatar));
+          setRequireUsername(Boolean(matched.require_username));
+          setRequireSub(Boolean(matched.require_subscription));
+          setBlockedWords(String(matched.blocked_words_csv || ''));
+          setDelayMin(Number(matched.human_delay_min_sec ?? 5));
+          setDelayMax(Number(matched.human_delay_max_sec ?? 15));
+        }
+      }
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : 'تعذر الاتصال بالخادم.');
+    }
   };
   useEffect(() => { void load(); }, []);
 
   const addRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
-    const r = await apiFetch('/api/ops/growth/join-requests', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ applicantName: name.trim(), applicantUsername: username.trim(), hasAvatar }),
-    });
-    if (r.ok) {
-      setRequests((await r.json()).requests ?? []);
-      setName(''); setUsername('');
-      setNotice('تمت إضافة طلب الانضمام إلى الطابور.');
+    setErrMsg('');
+    setNotice('');
+    try {
+      const r = await apiFetch('/api/ops/growth/join-requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          applicantName: name.trim(),
+          applicantUsername: username.trim(),
+          hasAvatar,
+          destinationId: selectedDestId || undefined,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        setRequests(d.requests ?? []);
+        setName(''); setUsername('');
+        setNotice('تمت إضافة طلب الانضمام إلى الطابور.');
+      } else {
+        setErrMsg(d.error || 'تعذر إضافة الطلب.');
+      }
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'فشل الاتصال بالخادم.');
+    }
+  };
+
+  const saveDestRules = async () => {
+    if (!selectedDestId) {
+      setErrMsg('اختر وجهة أولاً لحفظ قواعد الفرز الخاصة بها.');
+      return;
+    }
+    setErrMsg('');
+    setNotice('');
+    try {
+      const r = await apiFetch(`/api/growth-hub/join-requests/rules/${selectedDestId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reviewMode: mode,
+          requireAvatar,
+          requireUsername,
+          requireSubscription: requireSub,
+          blockedWordsCsv: blockedWords,
+          humanDelayMinSec: delayMin,
+          humanDelayMaxSec: delayMax,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) setNotice('تم حفظ قواعد الفرز لهذه الوجهة بنجاح.');
+      else setErrMsg(d.error || 'تعذر حفظ القواعد.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'فشل حفظ القواعد.');
     }
   };
 
   const runAutoProcess = async () => {
-    const r = await apiFetch('/api/growth-hub/join-requests/auto-process-advanced', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        mode,
-        requireAvatar,
-        requireUsername,
-        requireSubscription: requireSub,
-        blockObviousBots: blockBots,
-        blockScamNames: blockScam,
-        blockedWords: blockedWords.split(',').map((w) => w.trim()).filter(Boolean),
-        allowedScripts,
-        humanDelayMinSec: delayMin,
-        humanDelayMaxSec: delayMax,
-      }),
-    });
-    const d = await r.json();
-    if (r.ok) {
-      setRequests(d.requests ?? []);
-      setNotice(`المعالجة المتقدمة: فُحص ${d.processed} طلب (قُبل ${d.approved} · رُفض ${d.rejected} · مراجعة يدوية ${d.review}).`);
-    } else setNotice(d.error || 'تعذرت المعالجة.');
+    setErrMsg('');
+    setNotice('');
+    try {
+      const r = await apiFetch('/api/growth-hub/join-requests/auto-process-advanced', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode,
+          requireAvatar,
+          requireUsername,
+          requireSubscription: requireSub,
+          blockObviousBots: blockBots,
+          blockScamNames: blockScam,
+          blockedWords: blockedWords.split(',').map((w) => w.trim()).filter(Boolean),
+          allowedScripts,
+          humanDelayMinSec: delayMin,
+          humanDelayMaxSec: delayMax,
+          destinationId: selectedDestId || undefined,
+          executeLive,
+          botId: executeLive ? activeBotId : undefined,
+          chatId: executeLive ? testChatId.trim() : undefined,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        setRequests(d.requests ?? []);
+        const modeNote = d.localOnly
+          ? ' (محلياً فقط — لم يُرسل إلى تيليغرام)'
+          : d.liveErrors
+          ? ` (مع ${d.liveErrors} خطأ أثناء التنفيذ الحي)`
+          : ' (تم التنفيذ عبر Bot API)';
+        setNotice(`المعالجة المتقدمة: فُحص ${d.processed} طلب (قُبل ${d.approved} · رُفض ${d.rejected} · مراجعة يدوية ${d.review})${modeNote}.`);
+      } else {
+        setErrMsg(d.error || 'تعذرت المعالجة.');
+      }
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'فشل تشغيل الفرز التلقائي.');
+    }
   };
 
   const bulkDecide = async (ids: string[], status: 'approved' | 'rejected') => {
     if (ids.length === 0) return;
-    const r = await apiFetch('/api/ops/growth/join-requests/bulk-decide', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids, status, reason: 'قرار جماعي من مدير الطلبات' }),
-    });
-    if (r.ok) {
-      setRequests((await r.json()).requests ?? []);
-      setSelectedIds([]);
-      setNotice(`تم تنفيذ القرار على ${ids.length} طلب.`);
+    setErrMsg('');
+    setNotice('');
+    try {
+      const r = await apiFetch('/api/ops/growth/join-requests/bulk-decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, status, reason: 'قرار جماعي من مدير الطلبات' }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        setRequests(d.requests ?? []);
+        setSelectedIds([]);
+        setNotice(`تم تنفيذ القرار محلياً على ${ids.length} طلب.`);
+      } else {
+        setErrMsg(d.error || 'تعذر تنفيذ القرار الجماعي.');
+      }
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'فشل تنفيذ القرار الجماعي.');
     }
   };
 
   const testBot = async () => {
-    const r = await apiFetch('/api/growth-hub/join-requests/test-bot', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ botId: activeBotId, chatId: testChatId.trim() }),
-    });
-    const d = await r.json();
-    setNotice(r.ok ? `البوت يعمل بنجاح على "${d.info?.title}" (${d.info?.memberCount} عضو).` : d.error || 'فشل اختبار البوت.');
+    setErrMsg('');
+    setNotice('');
+    try {
+      const r = await apiFetch('/api/growth-hub/join-requests/test-bot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ botId: activeBotId, chatId: testChatId.trim() }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) setNotice(`البوت يعمل بنجاح على "${d.info?.title}" (${d.info?.memberCount} عضو).`);
+      else setErrMsg(d.error || 'فشل اختبار البوت.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'تعذر اختبار البوت.');
+    }
   };
 
   const liveDecide = async (approve: boolean) => {
-    const r = await apiFetch('/api/ops/growth/join-requests/live-decide', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ botId: activeBotId, chatId: testChatId.trim(), userId: liveUserId.trim(), approve }),
-    });
-    const d = await r.json();
-    setNotice(r.ok ? `تم ${approve ? 'قبول' : 'رفض'} الطلب حياً عبر Bot API.` : d.error || 'تعذر القرار الحي.');
+    setErrMsg('');
+    setNotice('');
+    try {
+      const r = await apiFetch('/api/ops/growth/join-requests/live-decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ botId: activeBotId, chatId: testChatId.trim(), userId: liveUserId.trim(), approve }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) setNotice(`تم ${approve ? 'قبول' : 'رفض'} الطلب حياً عبر Bot API.`);
+      else setErrMsg(d.error || 'تعذر القرار الحي.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'تعذر تنفيذ القرار الحي.');
+    }
   };
 
   const toggleScript = (s: 'arabic' | 'latin' | 'cyrillic' | 'cjk') => {
@@ -176,11 +288,29 @@ export const GrowthJoinRequestsPanel: React.FC<{ botTokens: BotTokenSummary[] }>
         <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-bold text-slate-800">قواعد الموافقة التلقائية وفلاتر الفرز (الأبجدية / البوتات / السبام / التأخير البشري)</span>
-            <select value={mode} onChange={(e) => setMode(e.target.value as typeof mode)} className="h-8 px-2 rounded border border-slate-300 bg-white">
-              <option value="rules">تطبيق القواعد والفرز</option>
-              <option value="approve_all">قبول الكل تلقائياً</option>
-              <option value="manual">مراجعة يدوية فقط</option>
-            </select>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="تخصيص الوجهة"
+                value={selectedDestId}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSelectedDestId(v);
+                  const dest = destinations.find((d) => d.id === v);
+                  if (dest?.handle && !testChatId) setTestChatId(dest.handle);
+                }}
+                className="h-8 px-2 rounded border border-slate-300 bg-white"
+              >
+                <option value="">كل الوجهات (قاعدة عامة)</option>
+                {destinations.map((d) => (
+                  <option key={d.id} value={d.id}>{d.title}{d.handle ? ` (${d.handle})` : ''}</option>
+                ))}
+              </select>
+              <select value={mode} onChange={(e) => setMode(e.target.value as typeof mode)} className="h-8 px-2 rounded border border-slate-300 bg-white">
+                <option value="rules">تطبيق القواعد والفرز</option>
+                <option value="approve_all">قبول الكل تلقائياً</option>
+                <option value="manual">مراجعة يدوية فقط</option>
+              </select>
+            </div>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
             {[
@@ -208,12 +338,26 @@ export const GrowthJoinRequestsPanel: React.FC<{ botTokens: BotTokenSummary[] }>
             <span>–</span>
             <input type="number" min={0} max={600} value={delayMax} onChange={(e) => setDelayMax(Number(e.target.value) || 0)} className="w-14 h-7 px-1.5 border border-slate-300 rounded bg-white font-mono-tabular" />
           </div>
-          <div className="flex gap-2">
-            <input placeholder="كلمات محظورة (مفصولة بفاصلة)" value={blockedWords} onChange={(e) => setBlockedWords(e.target.value)} className="flex-1 h-8 px-2.5 border border-slate-300 rounded-lg bg-white" />
+          <div className="flex flex-wrap items-center gap-2">
+            <input placeholder="كلمات محظورة (مفصولة بفاصلة)" value={blockedWords} onChange={(e) => setBlockedWords(e.target.value)} className="flex-1 min-w-[180px] h-8 px-2.5 border border-slate-300 rounded-lg bg-white" />
+            <label className="flex items-center gap-1.5 cursor-pointer px-2">
+              <input type="checkbox" checked={executeLive} onChange={(e) => setExecuteLive(e.target.checked)} className="accent-indigo-600" />
+              <span>تنفيذ حي عبر Bot API</span>
+            </label>
+            {selectedDestId && (
+              <button type="button" onClick={() => void saveDestRules()} className="h-8 px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 font-semibold">
+                حفظ قواعد الوجهة
+              </button>
+            )}
             <button type="button" onClick={() => void runAutoProcess()} className="h-8 px-4 rounded-lg bg-sky-600 text-white font-semibold hover:bg-sky-700">
               تشغيل الفرز التلقائي
             </button>
           </div>
+          {!executeLive && (
+            <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+              وضع المحاكاة/الطابور المحلي: سيُطبَّق القرار على الطلبات المحفوظة في القاعدة فقط. فعّل «تنفيذ حي عبر Bot API» وأدخل معرف البوت والقناة لتنفيذ القرارات على تيليغرام فعلياً.
+            </div>
+          )}
         </div>
 
         {/* Bot Permission Test & Live Decision */}
@@ -236,6 +380,7 @@ export const GrowthJoinRequestsPanel: React.FC<{ botTokens: BotTokenSummary[] }>
         </div>
 
         {notice && <div className="text-xs font-medium text-sky-800 bg-sky-50 border border-sky-200 rounded-lg p-2.5">{notice}</div>}
+        {errMsg && <div className="text-xs font-medium text-rose-800 bg-rose-50 border border-rose-200 rounded-lg p-2.5">{errMsg}</div>}
       </div>
 
       {/* Queue List */}

@@ -759,6 +759,45 @@ export function createOperationsRepository(deps: OperationsRepoDeps) {
     notifyStateChanged();
   }
 
+  function toggleAutoResponderRule(id: string, enabled: boolean, workspaceId?: string) {
+    const r = db
+      .prepare('UPDATE auto_responder_rules SET enabled = ? WHERE id = ? AND workspace_id = ?')
+      .run(enabled ? 1 : 0, id, ws(workspaceId));
+    notifyStateChanged();
+    return Number(r.changes ?? 0) > 0;
+  }
+
+  function incrementMessageTemplateUsage(id: string, workspaceId?: string) {
+    db.prepare(`UPDATE message_templates SET usage_count = usage_count + 1, updated_at = datetime('now') WHERE id = ? AND workspace_id = ?`).run(
+      id,
+      ws(workspaceId)
+    );
+  }
+
+  function getChannelReputationByHandle(handle: string, workspaceId?: string) {
+    const clean = (handle || '').trim().toLowerCase().replace(/^@+/, '');
+    if (!clean) return undefined;
+    return db
+      .prepare(
+        `SELECT * FROM channel_reputation
+         WHERE workspace_id = ? AND LOWER(REPLACE(channel_handle, '@', '')) = ?
+         LIMIT 1`
+      )
+      .get(ws(workspaceId), clean) as Record<string, unknown> | undefined;
+  }
+
+  function getCrmThreadMetaById(threadId: string, workspaceId?: string) {
+    const row = db
+      .prepare('SELECT * FROM crm_thread_meta WHERE thread_id = ? AND workspace_id = ?')
+      .get(threadId, ws(workspaceId)) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      ...row,
+      tags: parseJson<string[]>(row.tags_json, []),
+      customFields: parseJson<Record<string, string>>(row.custom_fields_json, {}),
+    };
+  }
+
   // ---------------- Publishing: Forwarder Links & Interceptor Rules ----------------
   function listForwarderLinks(workspaceId?: string) {
     return db.prepare('SELECT * FROM forwarder_links WHERE workspace_id = ? ORDER BY id DESC').all(ws(workspaceId));
@@ -1657,6 +1696,10 @@ export function createOperationsRepository(deps: OperationsRepoDeps) {
     saveAgentSafetyProfile,
     pruneExpiredOperationalRows,
     incrementAutoResponderRuleHit,
+    toggleAutoResponderRule,
+    incrementMessageTemplateUsage,
+    getChannelReputationByHandle,
+    getCrmThreadMetaById,
     bumpDestinationMemberCount,
     setProxyQuarantineState,
     getOperationsOverview,

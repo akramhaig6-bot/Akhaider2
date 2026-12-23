@@ -198,12 +198,22 @@ export function calculateTrustScore(input: TrustScoreInput): number {
   }).healthScore;
 }
 
-export function isEligibleForProduction(account: TelegramAccount, minTrustThreshold = 65): boolean {
+export function isEligibleForProduction(
+  account: TelegramAccount,
+  minTrustThreshold = 65,
+  mode: 'adder' | 'dm' = 'adder'
+): boolean {
+  const hasRoute = account.proxyId !== null || Boolean(account.residentialProxyMode);
+  const dmCap = account.dailyDmsCap ?? 15;
+  const hasQuota =
+    mode === 'dm'
+      ? (dmCap > 0 ? account.dailyDmsUsed < dmCap : true)
+      : account.dailyAddsUsed < account.dailyAddsCap;
   return (
     account.state === 'Active' &&
     account.trustScore >= minTrustThreshold &&
-    account.dailyAddsUsed < account.dailyAddsCap &&
-    account.proxyId !== null
+    hasQuota &&
+    hasRoute
   );
 }
 
@@ -315,17 +325,23 @@ export function selectNextWorkerAccount(
   accounts: TelegramAccount[],
   algorithm: RotationAlgorithm,
   currentIndex: number,
-  minTrustThreshold = 65
+  minTrustThreshold = 65,
+  mode: 'adder' | 'dm' = 'adder'
 ): { account: TelegramAccount | null; nextIndex: number; batchSize: number } {
-  const eligible = accounts.filter((acc) => isEligibleForProduction(acc, minTrustThreshold));
+  const eligible = accounts.filter((acc) => isEligibleForProduction(acc, minTrustThreshold, mode));
   if (eligible.length === 0) {
     return { account: null, nextIndex: 0, batchSize: 0 };
   }
 
+  const getHeadroom = (a: TelegramAccount) =>
+    mode === 'dm'
+      ? Math.max(0, (a.dailyDmsCap || 0) - (a.dailyDmsUsed || 0))
+      : Math.max(0, a.dailyAddsCap - a.dailyAddsUsed);
+
   if (algorithm === 'weighted-health') {
     const sorted = [...eligible].sort((a, b) => {
-      const aHeadroom = a.dailyAddsCap - a.dailyAddsUsed;
-      const bHeadroom = b.dailyAddsCap - b.dailyAddsUsed;
+      const aHeadroom = getHeadroom(a);
+      const bHeadroom = getHeadroom(b);
       return b.trustScore * 2 + bHeadroom - (a.trustScore * 2 + aHeadroom);
     });
     return { account: sorted[0], nextIndex: (currentIndex + 1) % eligible.length, batchSize: 3 };
@@ -334,7 +350,7 @@ export function selectNextWorkerAccount(
   if (algorithm === 'dynamic-batch') {
     const idx = currentIndex % eligible.length;
     const chosen = eligible[idx];
-    const remainingCap = Math.max(1, chosen.dailyAddsCap - chosen.dailyAddsUsed);
+    const remainingCap = Math.max(1, getHeadroom(chosen));
     const batchSize = Math.min(remainingCap, 2 + (idx % 4));
     return { account: chosen, nextIndex: (idx + 1) % eligible.length, batchSize };
   }
@@ -859,19 +875,54 @@ export function shouldSendFollowUp(
 }
 
 export function shouldSendMultiStepFollowUp(
-  thread: Pick<InboxThread, 'status' | 'messages' | 'lastOutboundAt' | 'followUpSent' | 'followUpStep' | 'accountId' | 'peerId'>,
+  thread: Pick<InboxThread, 'status' | 'messages' | 'lastOutboundAt' | 'followUpSent' | 'followUpStep' | 'accountId' | 'peerId'> & {
+    followUpPaused?: boolean;
+  },
   rule: FollowUpRule,
-  nowMs = Date.now()
-): { due: boolean; nextStepIndex: number; message: string; isFinalStep: boolean } {
-  if (!rule.enabled || thread.status === 'converted') {
-    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false };
+  nowMs = Date.now(),
+  context?: {
+    crmMeta?: { dealStage?: string; inboxState?: string; snoozeUntil?: string | null };
+    isBlacklisted?: boolean;
+    optOutDetected?: boolean;
+  }
+): { due: boolean; nextStepIndex: number; message: string; isFinalStep: boolean; blockedReason?: string } {
+  if (!rule.enabled) {
+    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false, blockedReason: 'rule_disabled' };
+  }
+  if (thread.followUpPaused) {
+    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false, blockedReason: 'thread_paused' };
+  }
+  if (thread.status === 'converted') {
+    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false, blockedReason: 'converted' };
+  }
+  if (context?.isBlacklisted) {
+    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false, blockedReason: 'blacklisted' };
+  }
+  if ((rule.stopOnOptOut !== false) && context?.optOutDetected) {
+    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false, blockedReason: 'opt_out' };
+  }
+  if (rule.stopOnCrmClosed !== false && context?.crmMeta) {
+    const stage = String(context.crmMeta.dealStage || '').toLowerCase();
+    const state = String(context.crmMeta.inboxState || '').toLowerCase();
+    if (stage === 'won' || stage === 'lost' || stage === 'unsubscribed') {
+      return { due: false, nextStepIndex: 0, message: '', isFinalStep: false, blockedReason: `crm_${stage}` };
+    }
+    if (state === 'done' || state === 'archived') {
+      return { due: false, nextStepIndex: 0, message: '', isFinalStep: false, blockedReason: `inbox_${state}` };
+    }
+    if (state === 'snoozed' && context.crmMeta.snoozeUntil) {
+      const snTs = Date.parse(context.crmMeta.snoozeUntil);
+      if (Number.isFinite(snTs) && snTs > nowMs) {
+        return { due: false, nextStepIndex: 0, message: '', isFinalStep: false, blockedReason: 'snoozed' };
+      }
+    }
   }
   if (!thread.accountId || !thread.peerId || !thread.lastOutboundAt) {
-    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false };
+    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false, blockedReason: 'missing_peer' };
   }
   const lastMsg = thread.messages[thread.messages.length - 1];
-  if (lastMsg && lastMsg.sender === 'lead') {
-    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false };
+  if (rule.stopOnReply !== false && lastMsg && lastMsg.sender === 'lead') {
+    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false, blockedReason: 'lead_replied' };
   }
   const steps =
     Array.isArray(rule.steps) && rule.steps.length > 0
@@ -881,18 +932,18 @@ export function shouldSendMultiStepFollowUp(
       : [];
 
   if (steps.length === 0) {
-    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false };
+    return { due: false, nextStepIndex: 0, message: '', isFinalStep: false, blockedReason: 'no_steps' };
   }
 
   const currentStep = thread.followUpStep ?? (thread.followUpSent ? 1 : 0);
   if (currentStep >= steps.length) {
-    return { due: false, nextStepIndex: currentStep, message: '', isFinalStep: true };
+    return { due: false, nextStepIndex: currentStep, message: '', isFinalStep: true, blockedReason: 'completed' };
   }
 
   const stepCfg = steps[currentStep];
   const sentTs = Date.parse(thread.lastOutboundAt);
   if (!Number.isFinite(sentTs)) {
-    return { due: false, nextStepIndex: currentStep, message: '', isFinalStep: false };
+    return { due: false, nextStepIndex: currentStep, message: '', isFinalStep: false, blockedReason: 'invalid_time' };
   }
 
   const due = nowMs - sentTs >= Math.max(1, stepCfg.delayHours) * 3600 * 1000;

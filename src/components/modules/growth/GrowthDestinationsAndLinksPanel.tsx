@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Brush, Link2, Power, QrCode, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { Brush, Copy, Download, Link2, Pencil, Power, QrCode, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
 import { apiFetch } from '../../../lib/apiClient';
 import { GROWTH_METHODS_CATALOG } from '../../../engine/growthLogic';
 import type { TelegramAccount } from '../../../types/omni';
@@ -55,6 +55,7 @@ export const GrowthDestinationsPanel: React.FC<{ accounts: TelegramAccount[] }> 
   const [tagsCsv, setTagsCsv] = useState('');
   const [dailyAddLimit, setDailyAddLimit] = useState(150);
   const [selectedAccId, setSelectedAccId] = useState('');
+  const [editingDest, setEditingDest] = useState<DestRow | null>(null);
   const [notice, setNotice] = useState('');
 
   const connected = accounts.filter((a) => a.hasConnectedSession);
@@ -182,6 +183,10 @@ export const GrowthDestinationsPanel: React.FC<{ accounts: TelegramAccount[] }> 
                   <Brush className="w-3.5 h-3.5 text-amber-600" />
                   <span>تنظيف رسائل الخدمة</span>
                 </button>
+                <button type="button" onClick={() => setEditingDest({ ...d })} className="h-8 px-2.5 rounded-lg border border-slate-200 hover:bg-slate-50 flex items-center gap-1">
+                  <Pencil className="w-3.5 h-3.5 text-sky-600" />
+                  <span>تعديل</span>
+                </button>
                 <button
                   type="button"
                   aria-label={`حذف ${d.title}`}
@@ -198,14 +203,111 @@ export const GrowthDestinationsPanel: React.FC<{ accounts: TelegramAccount[] }> 
           ))
         )}
       </div>
+
+      {editingDest && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4" onClick={() => setEditingDest(null)}>
+          <div className="bg-white rounded-xl p-5 space-y-3 max-w-md w-full shadow-xl text-xs" onClick={(e) => e.stopPropagation()}>
+            <h4 className="text-sm font-bold text-slate-900">تعديل إعدادات الوجهة: {editingDest.title}</h4>
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span>الأولوية (1–10)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={editingDest.priority ?? 5}
+                  onChange={(e) => setEditingDest({ ...editingDest, priority: Number(e.target.value) || 5 })}
+                  className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular"
+                />
+              </label>
+              <label className="space-y-1">
+                <span>السقف اليومي</span>
+                <input
+                  type="number"
+                  min={10}
+                  value={editingDest.daily_add_limit ?? 150}
+                  onChange={(e) => setEditingDest({ ...editingDest, daily_add_limit: Number(e.target.value) || 150 })}
+                  className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular"
+                />
+              </label>
+              <label className="space-y-1">
+                <span>التدوير بعد (عضو)</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={editingDest.rotate_after_members ?? 0}
+                  onChange={(e) => setEditingDest({ ...editingDest, rotate_after_members: Number(e.target.value) || 0 })}
+                  className="w-full h-9 px-2 border border-slate-300 rounded-lg font-mono-tabular"
+                />
+              </label>
+              <label className="space-y-1">
+                <span>التصنيف/المجموعة</span>
+                <input
+                  value={editingDest.group_name ?? ''}
+                  onChange={(e) => setEditingDest({ ...editingDest, group_name: e.target.value })}
+                  className="w-full h-9 px-2 border border-slate-300 rounded-lg"
+                />
+              </label>
+              <label className="space-y-1 col-span-2">
+                <span>وجهة التدوير التلقائي التالية (عند بلوغ السعة)</span>
+                <select
+                  value={editingDest.rotate_target_id ?? ''}
+                  onChange={(e) => setEditingDest({ ...editingDest, rotate_target_id: e.target.value || null })}
+                  className="w-full h-9 px-2 border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="">تلقائي (الوجهة الجاهزة التالية)</option>
+                  {dests
+                    .filter((x) => x.id !== editingDest.id)
+                    .map((x) => (
+                      <option key={x.id} value={x.id}>
+                        {x.title} {x.handle ? `(${x.handle})` : ''}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditingDest(null)} className="h-9 px-4 rounded-lg border border-slate-300">إلغاء</button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const r = await apiFetch(`/api/growth-hub/destinations/${editingDest.id}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      priority: editingDest.priority ?? 5,
+                      dailyAddLimit: editingDest.daily_add_limit ?? 150,
+                      rotateAfterMembers: editingDest.rotate_after_members ?? 0,
+                      groupName: editingDest.group_name ?? '',
+                      rotateTargetId: editingDest.rotate_target_id || null,
+                    }),
+                  });
+                  if (r.ok) {
+                    await load();
+                    setEditingDest(null);
+                    setNotice('تم تحديث إعدادات الوجهة ووجهة التدوير التلقائي.');
+                  } else {
+                    const d = await r.json().catch(() => ({}));
+                    setNotice(d.error || 'تعذر حفظ تعديلات الوجهة.');
+                  }
+                }}
+                className="h-9 px-4 rounded-lg bg-sky-600 text-white font-semibold"
+              >
+                حفظ التعديلات
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
 
 export const GrowthMethodsAndLinksPanel: React.FC<{ accounts: TelegramAccount[] }> = ({ accounts }) => {
   const [links, setLinks] = useState<LinkRow[]>([]);
-  const [campaigns, setCampaigns] = useState<Array<{ id: string; method_type: string; title: string; source_tag: string; target_count: number; converted_count: number }>>([]);
-  const [qrModal, setQrModal] = useState<{ label: string; qrDataUrl: string } | null>(null);
+  const [dests, setDests] = useState<DestRow[]>([]);
+  const [campaigns, setCampaigns] = useState<Array<{ id: string; method_type: string; title: string; source_tag: string; status?: string; target_count: number; converted_count: number }>>([]);
+  const [qrModal, setQrModal] = useState<{ label: string; url: string; qrDataUrl: string } | null>(null);
   const [notice, setNotice] = useState('');
 
   // Link Form
@@ -219,6 +321,8 @@ export const GrowthMethodsAndLinksPanel: React.FC<{ accounts: TelegramAccount[] 
   const [forcedSubChannel, setForcedSubChannel] = useState('');
 
   // Live MTProto & Bulk
+  const [liveAccId, setLiveAccId] = useState('');
+  const [liveDestId, setLiveDestId] = useState('');
   const [liveTarget, setLiveTarget] = useState('');
   const [bulkTags, setBulkTags] = useState('');
 
@@ -228,12 +332,17 @@ export const GrowthMethodsAndLinksPanel: React.FC<{ accounts: TelegramAccount[] 
   const [mSource, setMSource] = useState('');
 
   const connected = accounts.filter((a) => a.hasConnectedSession);
-  const activeAcc = connected[0]?.id || '';
+  const activeAcc = liveAccId || connected[0]?.id || '';
 
   const load = async () => {
-    const [lr, mr] = await Promise.all([apiFetch('/api/growth-hub/invite-links'), apiFetch('/api/growth-hub/methods')]);
+    const [lr, mr, dr] = await Promise.all([
+      apiFetch('/api/growth-hub/invite-links'),
+      apiFetch('/api/growth-hub/methods'),
+      apiFetch('/api/growth-hub/destinations'),
+    ]);
     if (lr.ok) setLinks((await lr.json()).links ?? []);
     if (mr.ok) setCampaigns((await mr.json()).campaigns ?? []);
+    if (dr.ok) setDests((await dr.json()).destinations ?? []);
   };
   useEffect(() => { void load(); }, []);
 
@@ -268,6 +377,7 @@ export const GrowthMethodsAndLinksPanel: React.FC<{ accounts: TelegramAccount[] 
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         accountId: activeAcc,
+        destinationId: liveDestId || undefined,
         targetGroup: liveTarget.trim(),
         label: label.trim() || `رابط ${sourceTag || 'جديد'}`,
         sourceTag,
@@ -294,11 +404,11 @@ export const GrowthMethodsAndLinksPanel: React.FC<{ accounts: TelegramAccount[] 
     else setNotice(d.error || 'فشل الإنشاء الجماعي.');
   };
 
-  const showQr = async (id: string) => {
-    const r = await apiFetch(`/api/ops/growth/invite-links/${id}/qr`);
+  const showQr = async (link: LinkRow) => {
+    const r = await apiFetch(`/api/ops/growth/invite-links/${link.id}/qr`);
     if (r.ok) {
       const d = await r.json();
-      setQrModal({ label: d.label, qrDataUrl: d.qrDataUrl });
+      setQrModal({ label: d.label, url: link.url, qrDataUrl: d.qrDataUrl });
     }
   };
 
@@ -352,8 +462,25 @@ export const GrowthMethodsAndLinksPanel: React.FC<{ accounts: TelegramAccount[] 
 
         {/* Live & Bulk actions */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs pt-2 border-t border-slate-100">
-          <div className="flex gap-2">
-            <input placeholder="@القناة/المجموعة لإنشاء رابط حي" value={liveTarget} onChange={(e) => setLiveTarget(e.target.value)} className="flex-1 h-9 px-2.5 border border-slate-300 rounded-lg font-mono-tabular" />
+          <div className="flex flex-wrap gap-2">
+            <select aria-label="حساب إنشاء الرابط الحي" value={activeAcc} onChange={(e) => setLiveAccId(e.target.value)} className="h-9 px-2 border border-slate-300 rounded-lg bg-white">
+              {connected.length === 0 ? <option value="">لا توجد جلسة</option> : connected.map((a) => <option key={a.id} value={a.id}>{a.phone}</option>)}
+            </select>
+            <select
+              aria-label="اختيار وجهة مسجلة"
+              value={liveDestId}
+              onChange={(e) => {
+                const v = e.target.value;
+                setLiveDestId(v);
+                const found = dests.find((x) => x.id === v);
+                if (found?.handle) setLiveTarget(found.handle);
+              }}
+              className="h-9 px-2 border border-slate-300 rounded-lg bg-white"
+            >
+              <option value="">وجهة مخصصة</option>
+              {dests.map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
+            </select>
+            <input placeholder="@القناة/المجموعة لإنشاء رابط حي" value={liveTarget} onChange={(e) => setLiveTarget(e.target.value)} className="flex-1 min-w-[140px] h-9 px-2.5 border border-slate-300 rounded-lg font-mono-tabular" />
             <button type="button" disabled={!activeAcc || !liveTarget.trim()} onClick={() => void createLiveLink()} className="h-9 px-3 rounded-lg bg-sky-600 text-white font-semibold disabled:opacity-40">
               إنشاء حي (MTProto)
             </button>
@@ -390,23 +517,24 @@ export const GrowthMethodsAndLinksPanel: React.FC<{ accounts: TelegramAccount[] 
                   </div>
                 </div>
                 <div className="flex items-center gap-1">
-                  <button type="button" onClick={() => void showQr(l.id)} aria-label={`QR لـ ${l.label}`} className="p-1.5 text-sky-600 hover:bg-sky-50 rounded-lg">
+                  <button type="button" onClick={() => void showQr(l)} aria-label={`QR لـ ${l.label}`} className="p-1.5 text-sky-600 hover:bg-sky-50 rounded-lg">
                     <QrCode className="w-4 h-4" />
                   </button>
                   <button
                     type="button"
                     aria-label={l.status === 'revoked' ? `تفعيل ${l.label}` : `إلغاء ${l.label}`}
                     onClick={async () => {
+                      const reactivate = l.status === 'revoked';
                       const r = await apiFetch(`/api/growth-hub/invite-links/${l.id}/revoke-live`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ accountId: activeAcc, targetGroup: liveTarget || undefined }),
+                        body: JSON.stringify({ accountId: activeAcc, targetGroup: liveTarget || undefined, reactivate }),
                       });
                       const d = await r.json().catch(() => ({}));
-                      setNotice(r.ok ? 'تم تحديث حالة رابط الدعوة.' : (d.error || 'تعذر تغيير حالة رابط الدعوة.'));
+                      setNotice(r.ok ? (reactivate ? 'تم إعادة تفعيل رابط الدعوة.' : 'تم إلغاء رابط الدعوة.') : (d.error || 'تعذر تغيير حالة رابط الدعوة.'));
                       if (r.ok) await load();
                     }}
-                    className="p-1.5 text-amber-600 hover:bg-amber-50 rounded-lg"
+                    className={`p-1.5 rounded-lg ${l.status === 'revoked' ? 'text-emerald-600 hover:bg-emerald-50' : 'text-amber-600 hover:bg-amber-50'}`}
                   >
                     <Power className="w-4 h-4" />
                   </button>
@@ -460,19 +588,55 @@ export const GrowthMethodsAndLinksPanel: React.FC<{ accounts: TelegramAccount[] 
         {campaigns.length > 0 && (
           <div className="divide-y divide-slate-100 text-xs">
             {campaigns.map((c) => (
-              <div key={c.id} className="py-2 flex items-center justify-between">
-                <span><strong>{c.title}</strong> · {c.method_type} {c.source_tag ? `· ${c.source_tag}` : ''}</span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const r = await apiFetch(`/api/growth-hub/methods/${c.id}`, { method: 'DELETE' });
-                    if (r.ok) setCampaigns((await r.json()).campaigns ?? []);
-                  }}
-                  className="text-slate-400 hover:text-rose-600 p-1"
-                  aria-label={`حذف ${c.title}`}
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+              <div key={c.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  <strong>{c.title}</strong> · {c.method_type} {c.source_tag ? `· ${c.source_tag}` : ''}{' '}
+                  <span className="text-slate-500 font-mono-tabular">({c.converted_count}/{c.target_count || '∞'})</span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label={`حالة ${c.title}`}
+                    value={c.status || 'active'}
+                    onChange={async (e) => {
+                      const r = await apiFetch(`/api/growth-hub/methods/${c.id}`, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ status: e.target.value }),
+                      });
+                      if (r.ok) setCampaigns((await r.json()).campaigns ?? []);
+                    }}
+                    className="h-7 px-1.5 border border-slate-200 rounded bg-white text-[11px]"
+                  >
+                    <option value="active">نشطة</option>
+                    <option value="paused">موقوفة</option>
+                    <option value="completed">مكتملة</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const r = await apiFetch(`/api/growth-hub/methods/${c.id}`, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ convertedCount: (c.converted_count || 0) + 1 }),
+                      });
+                      if (r.ok) setCampaigns((await r.json()).campaigns ?? []);
+                    }}
+                    className="h-7 px-2 rounded border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px] font-semibold"
+                  >
+                    +1 تحويل
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const r = await apiFetch(`/api/growth-hub/methods/${c.id}`, { method: 'DELETE' });
+                      if (r.ok) setCampaigns((await r.json()).campaigns ?? []);
+                    }}
+                    className="text-slate-400 hover:text-rose-600 p-1"
+                    aria-label={`حذف ${c.title}`}
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -484,6 +648,29 @@ export const GrowthMethodsAndLinksPanel: React.FC<{ accounts: TelegramAccount[] 
           <div className="bg-white rounded-xl p-5 space-y-3 text-center max-w-xs w-full shadow-xl" onClick={(e) => e.stopPropagation()}>
             <h4 className="text-sm font-bold text-slate-900">{qrModal.label}</h4>
             <img src={qrModal.qrDataUrl} alt={`QR ${qrModal.label}`} className="mx-auto rounded-lg border border-slate-200" />
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(qrModal.url);
+                    setNotice('تم نسخ رابط الدعوة إلى الحافظة.');
+                  } catch {
+                    setNotice(qrModal.url);
+                  }
+                }}
+                className="h-9 rounded-lg border border-slate-300 hover:bg-slate-50 font-semibold flex items-center justify-center gap-1"
+              >
+                <Copy className="w-3.5 h-3.5" /> نسخ الرابط
+              </button>
+              <a
+                href={qrModal.qrDataUrl}
+                download={`${qrModal.label.replace(/\s+/g, '-')}-qr.png`}
+                className="h-9 rounded-lg border border-sky-300 bg-sky-50 text-sky-900 hover:bg-sky-100 font-semibold flex items-center justify-center gap-1"
+              >
+                <Download className="w-3.5 h-3.5" /> تنزيل PNG
+              </a>
+            </div>
             <button type="button" onClick={() => setQrModal(null)} className="w-full h-9 rounded-lg bg-slate-900 text-white text-xs font-semibold">إغلاق</button>
           </div>
         </div>

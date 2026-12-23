@@ -42,10 +42,12 @@ interface ParsedTaskCfg {
   kind?: string;
   inviteMethod?: string;
   adaptiveDelayMultiplier?: number;
+  adaptiveDecayCleanOps?: number;
   cleanOpsSinceFlood?: number;
   opsSinceLastSwitch?: number;
   forceSwitchAfterOps?: number;
   speedMultiplier?: number;
+  nextRunAt?: number;
   addedCount?: number;
   skippedCount?: number;
   failedCount?: number;
@@ -120,7 +122,10 @@ export const LiveCampaignMonitor: React.FC<LiveCampaignMonitorProps> = ({
   const scopedTasks = useMemo(() => {
     return tasks.filter((t) => {
       if (taskIdFilter && t.id !== taskIdFilter) return false;
-      if (mode === 'adder') return t.module === 'adder' || t.module === 'growth';
+      if (mode === 'adder') {
+        const cfg = parseTaskCfg(t.configJson);
+        return t.module === 'adder' || t.module === 'growth' || (t.module === 'messaging' && cfg.inviteMethod === 'dm_with_link');
+      }
       return true;
     });
   }, [tasks, mode, taskIdFilter]);
@@ -153,7 +158,7 @@ export const LiveCampaignMonitor: React.FC<LiveCampaignMonitorProps> = ({
 
   const sendControl = async (
     taskId: string,
-    action: 'pause' | 'resume' | 'skip_target' | 'force_switch' | 'set_speed',
+    action: 'pause' | 'resume' | 'cancel' | 'skip_target' | 'force_switch' | 'set_speed',
     speedMultiplier?: number
   ) => {
     setBusyTaskId(taskId);
@@ -167,12 +172,16 @@ export const LiveCampaignMonitor: React.FC<LiveCampaignMonitorProps> = ({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'تعذر تنفيذ أمر التحكم.');
       setControlMsg(
-        action === 'skip_target'
+        data.warning
+          ? String(data.warning)
+          : action === 'skip_target'
           ? 'تم تخطي الهدف الحالي بنجاح.'
           : action === 'force_switch'
           ? 'تم طلب تبديل الحساب فوراً.'
+          : action === 'cancel'
+          ? 'تم إلغاء الحملة وإيقافها نهائياً.'
           : action === 'set_speed'
-          ? `تم ضبط معامل السرعة على ${speedMultiplier?.toFixed(1)}×.`
+          ? `تم ضبط السرعة على ${speedMultiplier?.toFixed(1)}× (كلما زاد الرقم قل التأخير).`
           : 'تم تحديث حالة المهمة.'
       );
       if (onRefreshState) await onRefreshState();
@@ -277,12 +286,17 @@ export const LiveCampaignMonitor: React.FC<LiveCampaignMonitorProps> = ({
                       </span>
                       {adaptMult > 1 && (
                         <span className="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-mono-tabular font-semibold">
-                          تأخير تكيّفي {adaptMult.toFixed(2)}× (نظيفة {cfg.cleanOpsSinceFlood ?? 0}/50)
+                          تأخير تكيّفي {adaptMult.toFixed(2)}× (نظيفة {cfg.cleanOpsSinceFlood ?? 0}/{cfg.adaptiveDecayCleanOps ?? 50})
                         </span>
                       )}
                       {Number(cfg.forceSwitchAfterOps ?? 0) > 0 && (
                         <span className="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-mono-tabular">
                           تبديل: {cfg.opsSinceLastSwitch ?? 0}/{cfg.forceSwitchAfterOps}
+                        </span>
+                      )}
+                      {t.status === 'running' && typeof cfg.nextRunAt === 'number' && cfg.nextRunAt > Date.now() && (
+                        <span className="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 text-[10px] font-mono-tabular">
+                          الدورة القادمة: {Math.max(1, Math.ceil((cfg.nextRunAt - Date.now()) / 1000))}ث
                         </span>
                       )}
                     </div>
@@ -327,7 +341,7 @@ export const LiveCampaignMonitor: React.FC<LiveCampaignMonitorProps> = ({
                           <Repeat className="w-3 h-3" />
                           <span>تبديل الحساب الآن</span>
                         </button>
-                        <label className="inline-flex items-center gap-1 px-2 h-7 rounded-lg border border-slate-200 bg-slate-50 text-[10px]">
+                        <label className="inline-flex items-center gap-1 px-2 h-7 rounded-lg border border-slate-200 bg-slate-50 text-[10px]" title="زيادة الرقم تقلل التأخير بين الدورات ضمن الحد الآمن">
                           <Gauge className="w-3 h-3 text-slate-500" />
                           <span>السرعة:</span>
                           <select
@@ -337,13 +351,23 @@ export const LiveCampaignMonitor: React.FC<LiveCampaignMonitorProps> = ({
                             onChange={(e) => void sendControl(t.id, 'set_speed', Number(e.target.value))}
                             className="bg-transparent font-mono-tabular font-semibold outline-none"
                           >
-                            <option value="0.5">0.5×</option>
-                            <option value="1">1.0×</option>
-                            <option value="1.5">1.5×</option>
-                            <option value="2">2.0×</option>
-                            <option value="3">3.0×</option>
+                            <option value="0.5">0.5× (أبطأ / تأخير مضاعف)</option>
+                            <option value="1">1.0× (عادي)</option>
+                            <option value="1.5">1.5× (أسرع قليلاً)</option>
+                            <option value="2">2.0× (أسرع)</option>
+                            <option value="3">3.0× (أقصى سرعة آمنة)</option>
                           </select>
                         </label>
+                        {t.status !== 'suspended' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void sendControl(t.id, 'cancel')}
+                            className="h-7 px-2.5 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 inline-flex items-center gap-1 font-semibold"
+                          >
+                            <span>إلغاء الحملة</span>
+                          </button>
+                        )}
                       </>
                     )}
                   </div>
